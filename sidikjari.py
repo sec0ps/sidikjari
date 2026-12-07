@@ -2073,7 +2073,7 @@ class Sidikjari(ExtractorsMixin):
             if record.get('server_last_modified'):
                 all_md['http.last_modified'] = record['server_last_modified']
 
-            if self.use_filesystem_dates:
+            if self.use_filesystem_dates and file_path not in self._container_info:  # extracted files: extraction time
                 if not record['creation_date']:
                     record['creation_date'] = creation_time.isoformat()
                 if not record['modification_date']:
@@ -3621,6 +3621,139 @@ class Sidikjari(ExtractorsMixin):
         from difflib import SequenceMatcher
         return SequenceMatcher(None, str1, str2).ratio()
 
+    # ------------------------------------------------------------------
+    # Structured results (read by the web console's run explorer)
+    # ------------------------------------------------------------------
+
+    ENTITY_FIELDS = (
+        ('users', 'Users / Authors', 'authors'),
+        ('emails', 'Email Addresses', 'found_emails'),
+        ('software', 'Software', 'software'),
+        ('paths', 'File Paths', 'found_paths'),
+        ('domains', 'Domains', 'found_hostnames'),
+        ('ips', 'IP Addresses', 'found_ip_addresses'),
+        ('urls', 'URLs', 'found_urls'),
+    )
+
+    def write_results(self):
+        """results.json: documents, every finding with the documents it came from, pages, forms
+        and GPS points. metadata.json: full per-document metadata, loaded on demand."""
+        run_dir = os.path.abspath(self.output_dir)
+
+        def rel(path):
+            if not path:
+                return None
+            path = os.path.abspath(path)
+            return os.path.relpath(path, run_dir).replace(os.sep, '/') if path.startswith(run_dir + os.sep) else None
+
+        def plain(value):
+            if isinstance(value, (set, list, tuple)):
+                return sorted((plain(v) for v in value), key=lambda v: str(v).lower())
+            if isinstance(value, dict):
+                return {str(k): plain(v) for k, v in value.items()}
+            if isinstance(value, (str, int, float, bool)) or value is None:
+                return value
+            return str(value)
+
+        with self._lock:
+            records = sorted(self.document_metadata.items(), key=lambda kv: (kv[1]['filename'].lower(), kv[0]))
+        doc_ids = {fp: f"d{i}" for i, (fp, _) in enumerate(records)}
+        documents, metadata = [], {}
+        index = {key: defaultdict(set) for key, _, _ in self.ENTITY_FIELDS}
+        finding_index = defaultdict(lambda: defaultdict(set))
+        gps = []
+        for fp, rec in records:
+            did = doc_ids[fp]
+            findings = {}
+            for category, value in (rec.get('findings') or {}).items():
+                if isinstance(value, dict):
+                    items = [f"{k}: {v}" for k, v in value.items()]
+                    findings[category] = plain(value)
+                else:
+                    items = [str(v) for v in value]
+                    findings[category] = plain(value)
+                for item in items:
+                    finding_index[category][item].add(did)
+            for key, _, field in self.ENTITY_FIELDS:
+                for value in rec.get(field) or ():
+                    index[key][str(value)].add(did)
+            if rec.get('gps_data'):
+                gps.append({'doc': did, 'name': rec['filename'], **plain(rec['gps_data'])})
+            documents.append({
+                'id': did,
+                'filename': rec['filename'],
+                'type': rec['file_type'],
+                'family': FILE_TYPES.get(rec['file_type'], (None, 'Other Files'))[1],
+                'size': rec['file_size'],
+                'source': rec.get('source_url') or (fp if self.input_dir else None),
+                'container': rec.get('container'),
+                'file': rel(fp),
+                'title': plain(rec.get('title')), 'subject': plain(rec.get('subject')),
+                'company': plain(rec.get('company')),
+                'created': plain(rec.get('creation_date')), 'modified': plain(rec.get('modification_date')),
+                'server_last_modified': rec.get('server_last_modified'),
+                'authors': plain(rec.get('authors') or []), 'software': plain(rec.get('software') or []),
+                'emails': plain(rec.get('found_emails') or []), 'urls': plain(rec.get('found_urls') or []),
+                'paths': plain(rec.get('found_paths') or []), 'domains': plain(rec.get('found_hostnames') or []),
+                'ips': plain(rec.get('found_ip_addresses') or []),
+                'gps': plain(rec.get('gps_data')), 'device': plain(rec.get('device_info')),
+                'findings': findings,
+            })
+            metadata[did] = plain(rec.get('all_metadata') or {})
+
+        # values known globally but not tied to a document (e.g. IPs resolved from domains)
+        for key, attr in (('users', 'users'), ('emails', 'emails'), ('software', 'software'), ('paths', 'paths'),
+                          ('domains', 'internal_domains'), ('ips', 'ip_addresses')):
+            for value in getattr(self, attr):
+                index[key].setdefault(str(value), set())
+
+        resolved = {d: sorted(info.get('ips', ())) for d, info in (self.domain_data or {}).items() if info.get('ips')}
+        categories = []
+        for key, label, _ in self.ENTITY_FIELDS:
+            categories.append({'key': key, 'label': label, 'group': 'entities',
+                               'items': [{'value': v, 'docs': sorted(ids, key=lambda x: int(x[1:])),
+                                          **({'resolves': resolved[v]} if key == 'domains' and v in resolved else {})}
+                                         for v, ids in sorted(index[key].items(), key=lambda kv: (-len(kv[1]), kv[0].lower()))]})
+        by_name = defaultdict(set)
+        for fp, rec in records:
+            by_name[rec['filename']].add(doc_ids[fp])
+        for key in GLOBAL_FINDINGS:   # roll-ups recorded without a document (e.g. files_with_macros)
+            for value in self.findings.get(key, ()):
+                if not any(str(value) in finding_index[k] for k in (key,)):
+                    finding_index[key][str(value)].update(by_name.get(str(value), set()))
+        for key in list(GLOBAL_FINDINGS) + sorted(k for k in finding_index if k not in GLOBAL_FINDINGS):
+            if key not in finding_index:
+                continue
+            categories.append({'key': key, 'label': FINDING_LABELS.get(key, key.replace('_', ' ').title()),
+                               'group': 'findings' if key in GLOBAL_FINDINGS else 'details',
+                               'items': [{'value': v, 'docs': sorted(ids, key=lambda x: int(x[1:]))}
+                                         for v, ids in sorted(finding_index[key].items(),
+                                                              key=lambda kv: (-len(kv[1]), kv[0].lower()))]})
+        if gps:
+            categories.append({'key': 'gps', 'label': 'GPS Locations', 'group': 'findings',
+                               'items': [{'value': f"{g['lat']:.6f}, {g['lon']:.6f}", 'lat': g['lat'], 'lon': g['lon'],
+                                          'docs': [g['doc']]} for g in gps]})
+
+        forms = [{'url': f['url'], 'title': f['title'], 'attributes': plain(f['attributes']),
+                  'screenshot': rel(f.get('screenshot_path'))} for f in self.form_data]
+        results = {
+            'version': get_version(),
+            'generated': datetime.now().isoformat(timespec='seconds'),
+            'target': self.target_url or self.input_dir,
+            'landing_screenshot': rel(self.landing_screenshot),
+            'counts': self.summary_counts(),
+            'categories': categories,
+            'documents': documents,
+            'pages': sorted(self.visited_urls),
+            'document_urls': sorted(self.document_urls),
+            'forms': forms,
+        }
+        for name, data in (('results.json', results), ('metadata.json', metadata)):
+            path = os.path.join(self.output_dir, name)
+            with open(path + '.tmp', 'w', encoding='utf-8') as fh:
+                json.dump(data, fh, ensure_ascii=False, default=str)
+            os.replace(path + '.tmp', path)
+
     def summary_counts(self):
         return {
             "pages_visited": len(self.visited_urls),
@@ -3694,6 +3827,10 @@ class Sidikjari(ExtractorsMixin):
         finally:
             self._shutdown_downloads()
             self.close()
+            try:
+                self.write_results()
+            except Exception:
+                self.log.exception("Could not write structured results")
             self._write_run_meta(status=status, error=error,
                                  finished=datetime.now().isoformat(timespec="seconds"),
                                  report=os.path.basename(report_path) if report_path else None,

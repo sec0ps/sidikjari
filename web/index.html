@@ -91,7 +91,8 @@
 
   <!-- DETAIL -->
   <section class="pane" id="detailPane">
-    <div class="pane-h">Run <span class="muted mono" id="detailKey"></span></div>
+    <div class="pane-h">Run <span class="muted mono" id="detailKey"></span>
+      <button id="btnFocus" class="mini right" type="button" title="Hide the scan form and run list">Expand</button></div>
     <div id="detailHead" class="detail-head"><p class="muted">Select a run, or start a scan.</p></div>
     <div class="actions">
       <a id="btnReport" class="btn" target="_blank" rel="noopener" hidden>Open report</a>
@@ -99,12 +100,27 @@
       <button id="btnCancel" class="btn danger" hidden>Cancel</button>
       <button id="btnDelete" class="btn danger right" hidden>Delete run</button>
     </div>
-    <div class="pane-h sub">Log <label class="chk right"><input type="checkbox" id="followLog" checked> follow</label></div>
-    <pre id="log" class="log"></pre>
+    <nav id="tabs" class="tabs" hidden>
+      <button type="button" class="tab" data-tab="overview">Overview</button>
+      <button type="button" class="tab" data-tab="findings">Findings <span class="tab-n" id="nFindings"></span></button>
+      <button type="button" class="tab" data-tab="documents">Documents <span class="tab-n" id="nDocs"></span></button>
+      <button type="button" class="tab" data-tab="pages">Pages &amp; Forms</button>
+      <button type="button" class="tab" data-tab="log">Log</button>
+    </nav>
+    <div class="tabview" id="tab-overview" hidden></div>
+    <div class="tabview" id="tab-findings" hidden></div>
+    <div class="tabview" id="tab-documents" hidden></div>
+    <div class="tabview" id="tab-pages" hidden></div>
+    <div class="tabview logview" id="tab-log" hidden>
+      <div class="logbar"><label class="chk"><input type="checkbox" id="followLog" checked> follow</label></div>
+      <pre id="log" class="log"></pre>
+    </div>
+    <aside id="drawer" class="drawer" hidden></aside>
   </section>
 </main>
 
 <div id="toast" class="toast hidden"></div>
 <script src="/static/app.js"></script>
+<script src="/static/explorer.js"></script>
 </body>
 </html>

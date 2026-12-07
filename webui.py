@@ -622,6 +622,103 @@ def r_report(req, client, run):
     return TEXT(body, 200, "text/html; charset=utf-8", {"Content-Security-Policy": REPORT_CSP})
 
 
+_METADATA_CACHE = {}
+_METADATA_LOCK = threading.Lock()
+
+
+def _run_json(path, name):
+    """Load a JSON file from a run folder, cached by mtime."""
+    full = os.path.join(path, name)
+    try:
+        mtime = os.path.getmtime(full)
+    except OSError:
+        return None
+    with _METADATA_LOCK:
+        cached = _METADATA_CACHE.get(full)
+        if cached and cached[0] == mtime:
+            return cached[1]
+    with open(full, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    with _METADATA_LOCK:
+        if len(_METADATA_CACHE) > 32:
+            _METADATA_CACHE.clear()
+        _METADATA_CACHE[full] = (mtime, data)
+    return data
+
+
+@route("GET", r"/api/runs/(?P<client>[^/]+)/(?P<run>[^/]+)/results")
+def r_results(req, client, run):
+    path = APP.run_path(client, run)
+    if not path:
+        return JSON({"error": "run not found"}, 404)
+    full = os.path.join(path, "results.json")
+    if not os.path.isfile(full):
+        active = APP.active_job(f"{client}/{run}")
+        return JSON({"error": "results are written when the run finishes" if active else
+                     "this run has no structured results (it predates Sidikjari 1.4); open its report instead",
+                     "pending": bool(active)}, 404)
+    with open(full, "rb") as fh:
+        body = fh.read()
+    return TEXT(body, 200, "application/json")
+
+
+@route("GET", r"/api/runs/(?P<client>[^/]+)/(?P<run>[^/]+)/documents/(?P<doc>d\d+)")
+def r_document_metadata(req, client, run, doc):
+    path = APP.run_path(client, run)
+    if not path:
+        return JSON({"error": "run not found"}, 404)
+    try:
+        data = _run_json(path, "metadata.json")
+    except (OSError, ValueError) as e:
+        return JSON({"error": f"metadata unreadable: {e}"}, 500)
+    if data is None or doc not in data:
+        return JSON({"error": "document not found"}, 404)
+    return JSON({"id": doc, "metadata": data[doc]})
+
+
+_FILE_ROOTS = ("documents", "screenshots", "form_screenshots")
+_INLINE_IMAGES = {".png": "image/png"}
+
+
+@route("GET", r"/api/runs/(?P<client>[^/]+)/(?P<run>[^/]+)/files/(?P<rel>.+)")
+def r_run_file(req, client, run, rel):
+    """Downloaded documents (always as attachments) and screenshots (inline PNG)."""
+    path = APP.run_path(client, run)
+    if not path:
+        return TEXT("run not found", 404)
+    parts = rel.split("/")
+    if not parts or parts[0] not in _FILE_ROOTS or any(p in ("", ".", "..") for p in parts):
+        return TEXT("not found", 404)
+    full = os.path.join(path, *parts)
+    real = os.path.realpath(full)
+    if not real.startswith(os.path.realpath(path) + os.sep) or not os.path.isfile(real):
+        return TEXT("not found", 404)
+    probe = full
+    while probe != path:
+        if os.path.islink(probe):
+            return TEXT("not found", 404)
+        probe = os.path.dirname(probe)
+    ext = os.path.splitext(real)[1].lower()
+    inline = parts[0] in ("screenshots", "form_screenshots") and ext in _INLINE_IMAGES
+    h = req.h
+    size = os.path.getsize(real)
+    name = os.path.basename(real).replace('"', "")
+    h.send_response(200)
+    h.send_header("Content-Type", _INLINE_IMAGES[ext] if inline else "application/octet-stream")
+    h.send_header("Content-Length", str(size))
+    if not inline:
+        from urllib.parse import quote as _quote
+        h.send_header("Content-Disposition", f"attachment; filename=\"{name}\"; filename*=UTF-8''{_quote(name)}")
+    h._common_headers(REPORT_CSP if inline else CONSOLE_CSP)
+    h.end_headers()
+    try:
+        with open(real, "rb") as fh:
+            shutil.copyfileobj(fh, h.wfile, 1 << 20)
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+    return None
+
+
 @route("GET", r"/api/runs/(?P<client>[^/]+)/(?P<run>[^/]+)/download")
 def r_download(req, client, run):
     path = APP.run_path(client, run)

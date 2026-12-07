@@ -53,6 +53,7 @@ const enc = encodeURIComponent;
 const runUrl = (key) => { const [c, r] = key.split("/"); return `/api/runs/${enc(c)}/${enc(r)}`; };
 const fmtTime = (iso) => iso ? iso.replace("T", " ") : "";
 const ACTIVE = new Set(["running", "queued", "cancelling"]);
+const ACTIVE_STATES = ACTIVE;
 
 /* ---- status ---- */
 async function loadStatus() {
@@ -155,17 +156,6 @@ async function loadDetail(replaceLog) {
       el("span", { text: "started " + fmtTime(info.started) }),
       info.finished ? el("span", { text: "finished " + fmtTime(info.finished) }) : null));
   if (info.error) head.append(el("div", { class: "err", text: info.error }));
-  const c = info.counts || {};
-  const tiles = [["pages", c.pages_visited], ["docs found", c.documents_found], ["docs analyzed", c.documents_analyzed],
-                 ["forms", c.forms], ["users", c.users], ["emails", c.emails], ["software", c.software],
-                 ["paths", c.paths], ["domains", c.domains], ["IPs", c.ip_addresses]];
-  const extra = {comment_and_revision_authors: "comment authors", account_ids: "account IDs", printers: "printers",
-                 external_references: "external refs", saved_from_paths: "save paths", sensitivity_labels: "labels / tenants",
-                 files_with_macros: "macro files", mail_servers: "mail servers", signing_certificates: "signers",
-                 debug_paths: "PDB paths", build_hosts: "build hosts"};
-  for (const [key, label] of Object.entries(extra)) if (c[key]) tiles.push([label, c[key]]);
-  head.append(el("div", { class: "counts" },
-    ...tiles.filter(([, v]) => v != null).map(([l, v]) => el("div", { class: "count" }, el("b", { text: v }), el("label", { text: l })))));
 
   const [client, run] = key.split("/");
   const active = ACTIVE.has(info.status);
@@ -182,6 +172,7 @@ async function loadDetail(replaceLog) {
     for (const line of (info.log || "").split("\n")) if (line) appendLogLine(line, false);
     scrollLog(true);
   }
+  await Explorer.update(key, info, replaceLog);
 }
 
 function appendLogLine(line, scroll) {
@@ -353,6 +344,7 @@ function clearDetail() {
   $("detailHead").replaceChildren(el("p", { class: "muted", text: "Select a run, or start a scan." }));
   for (const id of ["btnReport", "btnZip", "btnCancel", "btnDelete"]) $(id).hidden = true;
   $("log").replaceChildren();
+  Explorer.reset();
 }
 
 async function cancelRun() {
@@ -401,6 +393,16 @@ document.addEventListener("DOMContentLoaded", () => {
   $("scanForm").addEventListener("submit", startScan);
   $("btnCancel").addEventListener("click", cancelRun);
   $("btnDelete").addEventListener("click", deleteRun);
+  document.querySelectorAll("#tabs .tab").forEach(b => b.addEventListener("click", () => Explorer.showTab(b.dataset.tab)));
+  const FOCUS_KEY = "sidikjari.focus";
+  const setFocus = (on) => {
+    document.body.classList.toggle("focus", on);
+    $("btnFocus").textContent = on ? "Show panels" : "Expand";
+    try { localStorage.setItem(FOCUS_KEY, on ? "1" : ""); } catch (e) { /* ignore */ }
+  };
+  $("btnFocus").addEventListener("click", () => setFocus(!document.body.classList.contains("focus")));
+  try { setFocus(localStorage.getItem(FOCUS_KEY) === "1"); } catch (e) { /* ignore */ }
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") Explorer.closeDrawer(); });
   $("runFilter").addEventListener("input", renderRuns);
   $("typesAll").addEventListener("click", () => setAllTypes(true));
   $("typesNone").addEventListener("click", () => setAllTypes(false));

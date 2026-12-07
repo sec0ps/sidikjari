@@ -92,6 +92,8 @@ output/
     20261207-142210_www.acme.com/
       Sidikjari_report.html   self-contained report (screenshots, Leaflet and d3 embedded)
       run.json                client, target, options, status, counts, timestamps
+      results.json            structured findings with their source documents (run explorer)
+      metadata.json           full per-document metadata (run explorer)
       Sidikjari.log           this run's log
       documents/              downloaded files, <sha1(url)[:10]>_<filename>
       screenshots/            landing page capture
@@ -125,6 +127,16 @@ Listens on all interfaces (port 8778) and prints one URL per local address, each
 ```
 
 Opening that URL plants an HttpOnly cookie and strips the token from the address bar; any request without a valid token (query, cookie, or `X-Sidikjari-Token` header) gets a 401. From the console you can start URL or local-folder scans per client, follow each run's log live, cancel a run (partial results are kept), browse every client's runs, open reports, download a run as a zip, and delete a run or an entire client. CLI runs show up in the console too, since both read the same results directory.
+
+Selecting a run opens the run explorer:
+
+- **Overview** – counts grouped into Collection, People, Infrastructure and Software & Exposure; every non-zero tile opens the matching data. Below them, the top users, email addresses, domains, paths, software and external references with how many documents each came from.
+- **Findings** – every category (discovered entities, key findings such as comment authors, account IDs, printers, sensitivity labels, mail servers and PDB paths, plus per-format details). Filter values, expand a value to see the documents it came from, copy the list or export it as CSV. Domains show the IPs they resolved to; GPS points link to OpenStreetMap.
+- **Documents** – sortable, filterable table of every analyzed file, including files extracted from archives, emails and Office documents. A row opens a drawer with the source URL or container, properties, device, every value found in it, format-specific findings, all metadata fields (with a filter), and a download button.
+- **Pages & Forms** – the landing-page screenshot, sensitive forms with their screenshots and attributes, and the crawled page and document URL lists.
+- **Log** – the run's log, live while it runs.
+
+**Expand** hides the scan form and run list so the explorer gets the full window. The explorer reads `results.json` and `metadata.json`, which every run (including cancelled ones) writes to its folder from v1.4 on; runs made by earlier versions still open their HTML report. Downloaded documents are served as attachments, never rendered in the browser.
 
 Deleting removes the run folder (report, downloaded and extracted documents, screenshots, log, `run.json`) or the whole client folder with every run in it; an emptied client folder is removed as well. A run delete asks for confirmation, a client delete requires typing the client's folder name, and both are refused while a scan in scope is still running (cancel it first). Deletion is confined to the results directory and never follows symlinks.
 
