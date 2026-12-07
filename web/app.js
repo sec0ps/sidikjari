@@ -59,6 +59,17 @@ async function loadStatus() {
   try {
     const st = await get("/api/status");
     $("ver").textContent = "v" + st.version;
+    const banner = $("staleBanner");
+    let stale = "";
+    if (!st.api || !st.file_types) {
+      stale = "The web interface process is older than these console files (no file-type data from the server). " +
+              "Restart it: stop python3 sidikjari.py --web and start it again.";
+    } else if (st.disk_version && st.disk_version !== st.version) {
+      stale = `Sidikjari v${st.disk_version} is installed on disk but this web interface is still running v${st.version}. ` +
+              "Restart it to load the update.";
+    }
+    banner.textContent = stale;
+    banner.hidden = !stale;
     $("dotExif").className = "dot " + (st.exiftool ? "on" : "err");
     $("dotChrome").className = "dot " + (st.chrome ? "on" : "err");
     $("dotChrome").title = st.chrome ? "Chrome found" : "Chrome not found - screenshots disabled";
@@ -96,8 +107,10 @@ function renderRuns() {
     shown++;
     const box = el("div", { class: "client" + (collapsed.has(c.client_slug) ? " collapsed" : "") });
     box.dataset.client = c.client_slug;
+    const del = el("button", { class: "btn danger del", title: "Delete this client and all of its runs", text: "Delete" });
+    del.addEventListener("click", (e) => { e.stopPropagation(); deleteClient(c); });
     box.append(el("div", { class: "client-h", onclick: () => box.classList.toggle("collapsed") },
-      el("span", { text: c.client }), el("span", { class: "count", text: runs.length + " run" + (runs.length === 1 ? "" : "s") })));
+      el("span", { text: c.client }), el("span", { class: "count", text: c.runs.length + " run" + (c.runs.length === 1 ? "" : "s") }), del));
     for (const r of runs) {
       const key = c.client_slug + "/" + r.run;
       const row = el("div", { class: "run" + (S.selected === key ? " sel" : ""), onclick: () => selectRun(key) },
@@ -124,7 +137,11 @@ async function loadDetail(replaceLog) {
   if (!S.selected) return;
   const key = S.selected;
   let info;
-  try { info = await get(runUrl(key) + (replaceLog ? "" : "?log=0")); } catch (e) { toast(e.message, "err"); return; }
+  try { info = await get(runUrl(key) + (replaceLog ? "" : "?log=0")); }
+  catch (e) {
+    if (/not found/i.test(e.message)) { if (S.selected === key) clearDetail(); return; }
+    toast(e.message, "err"); return;
+  }
   if (S.selected !== key) return;
   $("detailKey").textContent = key;
 
@@ -142,6 +159,11 @@ async function loadDetail(replaceLog) {
   const tiles = [["pages", c.pages_visited], ["docs found", c.documents_found], ["docs analyzed", c.documents_analyzed],
                  ["forms", c.forms], ["users", c.users], ["emails", c.emails], ["software", c.software],
                  ["paths", c.paths], ["domains", c.domains], ["IPs", c.ip_addresses]];
+  const extra = {comment_and_revision_authors: "comment authors", account_ids: "account IDs", printers: "printers",
+                 external_references: "external refs", saved_from_paths: "save paths", sensitivity_labels: "labels / tenants",
+                 files_with_macros: "macro files", mail_servers: "mail servers", signing_certificates: "signers",
+                 debug_paths: "PDB paths", build_hosts: "build hosts"};
+  for (const [key, label] of Object.entries(extra)) if (c[key]) tiles.push([label, c[key]]);
   head.append(el("div", { class: "counts" },
     ...tiles.filter(([, v]) => v != null).map(([l, v]) => el("div", { class: "count" }, el("b", { text: v }), el("label", { text: l })))));
 
@@ -152,6 +174,7 @@ async function loadDetail(replaceLog) {
   $("btnZip").hidden = active;
   $("btnZip").href = runUrl(key) + "/download";
   $("btnCancel").hidden = !active || info.status === "cancelling";
+  $("btnDelete").hidden = active;
 
   if (replaceLog) {
     const log = $("log");
@@ -248,8 +271,7 @@ function syncTypes() {
   try { localStorage.setItem(TYPES_KEY, JSON.stringify([...S.types])); } catch (e) { /* storage unavailable */ }
 }
 
-function collapseTypes() {
-  $("typesPanel").open = false;
+function collapseCategories() {
   $("typeCats").querySelectorAll("details.cat[open]").forEach(d => { d.open = false; });
 }
 
@@ -285,7 +307,7 @@ async function startScan(ev) {
   try {
     const r = await post("/api/scan", body);
     toast("Scan started: " + r.client_slug + "/" + r.run, "ok");
-    collapseTypes();
+    collapseCategories();
     $("fTarget").value = "";
     await loadRuns();
     await selectRun(r.client_slug + "/" + r.run);
@@ -295,6 +317,42 @@ async function startScan(ev) {
   } finally {
     btn.disabled = false;
   }
+}
+
+async function deleteRun() {
+  if (!S.selected) return;
+  const key = S.selected;
+  if (!confirm(`Delete run ${key}?\n\nThis permanently removes the report, downloaded documents, ` +
+               `extracted files, screenshots, log and run record.`)) return;
+  try {
+    await post(runUrl(key) + "/delete");
+    toast("Deleted " + key, "ok");
+    clearDetail();
+    loadRuns();
+  } catch (e) { toast(e.message, "err"); }
+}
+
+async function deleteClient(c) {
+  const runs = c.runs.length;
+  const typed = prompt(`Delete client "${c.client}" and all ${runs} run${runs === 1 ? "" : "s"}?\n\n` +
+                       `Every report, document, screenshot and log for this client is permanently removed.\n\n` +
+                       `Type the folder name to confirm:  ${c.client_slug}`);
+  if (typed === null) return;
+  if (typed.trim() !== c.client_slug) { toast("Name did not match; nothing deleted", "err"); return; }
+  try {
+    const r = await post(`/api/clients/${enc(c.client_slug)}/delete`, { confirm: c.client_slug });
+    toast(`Deleted client ${c.client} (${r.runs} run${r.runs === 1 ? "" : "s"})`, "ok");
+    if (S.selected && S.selected.startsWith(c.client_slug + "/")) clearDetail();
+    loadRuns();
+  } catch (e) { toast(e.message, "err"); }
+}
+
+function clearDetail() {
+  S.selected = null;
+  $("detailKey").textContent = "";
+  $("detailHead").replaceChildren(el("p", { class: "muted", text: "Select a run, or start a scan." }));
+  for (const id of ["btnReport", "btnZip", "btnCancel", "btnDelete"]) $(id).hidden = true;
+  $("log").replaceChildren();
 }
 
 async function cancelRun() {
@@ -342,12 +400,13 @@ document.addEventListener("DOMContentLoaded", () => {
   document.querySelectorAll('input[name="mode"]').forEach(r => r.addEventListener("change", syncMode));
   $("scanForm").addEventListener("submit", startScan);
   $("btnCancel").addEventListener("click", cancelRun);
+  $("btnDelete").addEventListener("click", deleteRun);
   $("runFilter").addEventListener("input", renderRuns);
   $("typesAll").addEventListener("click", () => setAllTypes(true));
   $("typesNone").addEventListener("click", () => setAllTypes(false));
-  // the type panel folds away when focus moves elsewhere in the page
+  // the panel stays open; an expanded category folds back when you click elsewhere
   document.addEventListener("click", (e) => {
-    if ($("typesPanel").open && !$("typesPanel").contains(e.target)) collapseTypes();
+    if (!$("typesPanel").contains(e.target)) collapseCategories();
   });
   syncMode();
   loadStatus();

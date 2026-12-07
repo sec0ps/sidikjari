@@ -62,6 +62,7 @@ REPORT_CSP = ("sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox
               "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 
 SJ = None          # the sidikjari module (passed in by serve())
+RUNNING_VERSION = None   # version.txt at launch; compared with disk to detect an un-restarted update
 APP = None         # AppState
 _TOKEN = ""
 
@@ -171,6 +172,47 @@ class AppState:
         self.publish("run", {"run": key, "status": "running"})
         return slug, run_name
 
+    def active_job(self, key):
+        job = self.job(key)
+        return job if job and job.thread and job.thread.is_alive() else None
+
+    def delete_run(self, client, run):
+        """Remove a run folder and everything in it. Refuses while the run is active."""
+        path = self.run_path(client, run)
+        if not path:
+            raise LookupError("run not found")
+        key = f"{client}/{run}"
+        if self.active_job(key):
+            raise RuntimeError("run is still active; cancel it first")
+        _remove_tree(path, self.base_dir)
+        with self.lock:
+            self.jobs.pop(key, None)
+        client_dir = os.path.join(self.base_dir, client)
+        try:
+            if not os.listdir(client_dir):
+                os.rmdir(client_dir)
+        except OSError:
+            pass
+
+    def delete_client(self, client):
+        """Remove a client folder with all of its runs. Refuses while any of them is active."""
+        if not SJ.is_safe_name(client):
+            raise LookupError("client not found")
+        if os.path.islink(os.path.join(self.base_dir, client)):
+            raise LookupError("client not found")
+        client_dir = os.path.realpath(os.path.join(self.base_dir, client))
+        if not client_dir.startswith(os.path.realpath(self.base_dir) + os.sep) or not os.path.isdir(client_dir):
+            raise LookupError("client not found")
+        active = [j.key for j in self.running_jobs() if j.client_slug == client]
+        if active:
+            raise RuntimeError(f"{len(active)} run(s) still active for this client; cancel them first")
+        runs = len([d for d in os.listdir(client_dir) if os.path.isdir(os.path.join(client_dir, d))])
+        _remove_tree(client_dir, self.base_dir)
+        with self.lock:
+            for key in [k for k in self.jobs if k.split("/", 1)[0] == client]:
+                self.jobs.pop(key, None)
+        return runs
+
     def job(self, key):
         with self.lock:
             return self.jobs.get(key)
@@ -179,7 +221,10 @@ class AppState:
     def run_path(self, client, run):
         if not (SJ.is_safe_name(client) and SJ.is_safe_name(run)):
             return None
-        path = os.path.realpath(os.path.join(self.base_dir, client, run))
+        raw = os.path.join(self.base_dir, client, run)
+        if os.path.islink(os.path.join(self.base_dir, client)) or os.path.islink(raw):
+            return None   # never follow links out of (or across) the results tree
+        path = os.path.realpath(raw)
         if not path.startswith(os.path.realpath(self.base_dir) + os.sep) or not os.path.isdir(path):
             return None
         return path
@@ -408,7 +453,9 @@ def r_static(req, fn):
 @route("GET", r"/api/status")
 def r_status(req):
     return JSON({
-        "version": SJ.get_version(),
+        "version": RUNNING_VERSION,
+        "disk_version": SJ.get_version(),
+        "api": 3,
         "exiftool": bool(shutil.which("exiftool")),
         "chrome": bool(SJ.Sidikjari.find_chrome()),
         "output_dir": APP.base_dir,
@@ -507,6 +554,51 @@ def r_run(req, client, run):
         pass
     info["log"] = tail
     return JSON(info)
+
+
+def _remove_tree(path, base_dir):
+    """rmtree confined to the results directory. Symlinks inside are removed, never followed."""
+    real = os.path.realpath(path)
+    base = os.path.realpath(base_dir)
+    if not real.startswith(base + os.sep) or real == base or os.path.islink(path):
+        raise PermissionError(f"refusing to delete {path}")
+    errors = []
+    shutil.rmtree(real, onerror=lambda func, p, exc: errors.append(f"{p}: {exc[1]}"))
+    if errors or os.path.exists(real):
+        raise OSError("could not delete everything: " + "; ".join(errors[:3]))
+
+
+@route("POST", r"/api/runs/(?P<client>[^/]+)/(?P<run>[^/]+)/delete")
+def r_delete_run(req, client, run):
+    try:
+        APP.delete_run(client, run)
+    except LookupError as e:
+        return JSON({"error": str(e)}, 404)
+    except RuntimeError as e:
+        return JSON({"error": str(e)}, 409)
+    except OSError as e:
+        return JSON({"error": str(e)}, 500)
+    logger.warning("web: deleted run %s/%s and all of its data", client, run)
+    APP.publish("run", {"run": f"{client}/{run}", "status": "deleted"})
+    return JSON({"ok": True})
+
+
+@route("POST", r"/api/clients/(?P<client>[^/]+)/delete")
+def r_delete_client(req, client):
+    data = req.json()
+    if data.get("confirm") != client:
+        return JSON({"error": "confirmation does not match the client folder name"}, 400)
+    try:
+        runs = APP.delete_client(client)
+    except LookupError as e:
+        return JSON({"error": str(e)}, 404)
+    except RuntimeError as e:
+        return JSON({"error": str(e)}, 409)
+    except OSError as e:
+        return JSON({"error": str(e)}, 500)
+    logger.warning("web: deleted client %s (%d run(s)) and all of its data", client, runs)
+    APP.publish("run", {"run": f"{client}/", "status": "deleted"})
+    return JSON({"ok": True, "runs": runs})
 
 
 @route("POST", r"/api/runs/(?P<client>[^/]+)/(?P<run>[^/]+)/cancel")
@@ -666,8 +758,9 @@ def _local_addresses():
 
 
 def serve(args, sidikjari_module):
-    global SJ, APP, _TOKEN
+    global SJ, APP, _TOKEN, RUNNING_VERSION
     SJ = sidikjari_module
+    RUNNING_VERSION = SJ.get_version()
     _TOKEN = args.token or secrets.token_urlsafe(24)
     if len(_TOKEN) < 16:
         raise SystemExit("--token must be at least 16 characters")

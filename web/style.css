@@ -135,6 +135,10 @@ input:focus,select:focus{outline:none;border-color:var(--info)}
 .log .w{color:var(--amber)}
 .log .e{color:var(--crit)}
 
+.banner{background:#3a2a10;color:var(--amber);border-bottom:1px solid var(--amber);padding:7px 12px;font-size:12.5px}
+.actions .right{margin-left:auto}
+.client-h .del{opacity:.45;transition:opacity .15s;padding:1px 7px;font-size:11px}
+.client-h:hover .del,.client-h .del:focus{opacity:1}
 .toast{position:fixed;bottom:16px;right:16px;background:var(--bg3);border:1px solid var(--line);
   padding:9px 14px;border-radius:6px;max-width:420px;box-shadow:0 4px 16px rgba(0,0,0,.5)}
 .toast.err{border-color:var(--crit);color:var(--crit)}

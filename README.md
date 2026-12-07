@@ -124,7 +124,11 @@ Listens on all interfaces (port 8778) and prints one URL per local address, each
   open:    http://10.0.0.15:8778/?token=Vx3...
 ```
 
-Opening that URL plants an HttpOnly cookie and strips the token from the address bar; any request without a valid token (query, cookie, or `X-Sidikjari-Token` header) gets a 401. From the console you can start URL or local-folder scans per client, follow each run's log live, cancel a run (partial results are kept), browse every client's runs, open reports, and download a run as a zip. CLI runs show up in the console too, since both read the same results directory.
+Opening that URL plants an HttpOnly cookie and strips the token from the address bar; any request without a valid token (query, cookie, or `X-Sidikjari-Token` header) gets a 401. From the console you can start URL or local-folder scans per client, follow each run's log live, cancel a run (partial results are kept), browse every client's runs, open reports, download a run as a zip, and delete a run or an entire client. CLI runs show up in the console too, since both read the same results directory.
+
+Deleting removes the run folder (report, downloaded and extracted documents, screenshots, log, `run.json`) or the whole client folder with every run in it; an emptied client folder is removed as well. A run delete asks for confirmation, a client delete requires typing the client's folder name, and both are refused while a scan in scope is still running (cancel it first). Deletion is confined to the results directory and never follows symlinks.
+
+If you `git pull` while the web interface is running, the console shows a banner until the process is restarted, since the server keeps running the code it was started with.
 
 Reports open under a sandboxing Content-Security-Policy: they run in an opaque origin with no network access except OpenStreetMap tiles, so content from target documents cannot reach the console's API.
 
@@ -150,7 +154,7 @@ Containers are expanded up to three levels deep (a photo inside a .docx inside a
 
 When a crawled link without a document extension answers with a file (e.g. `/download.aspx?id=7` serving a PDF), it is kept under its `Content-Disposition` name without a second request. Downloads that turn out to be HTML (soft 404s, login pages) are discarded.
 
-In the web console, the **File types** panel under the scan form lists the same categories. Each has a tri-state checkbox, All/None buttons and per-extension toggles; opening one category closes the others, and the panel folds away when you click elsewhere. The selection is remembered in the browser.
+In the web console, the **File types** panel under the scan form (open by default) lists the same categories. Each has a tri-state checkbox, All/None buttons and per-extension toggles; categories start collapsed, opening one closes the others, and an expanded category folds back when you click elsewhere. The selection is remembered in the browser.
 
 ### Screenshots
 
