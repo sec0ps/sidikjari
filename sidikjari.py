@@ -422,7 +422,6 @@ if __name__ == "__main__":
 
 import argparse
 import concurrent.futures
-import csv
 import hashlib
 import html
 import ipaddress
@@ -449,10 +448,11 @@ from rich.console import Console
 
 # Metadata extraction libraries
 from pypdf import PdfReader
-from PIL import Image
-from PIL.ExifTags import TAGS
-import docx
-import openpyxl
+
+# Format extractors and the file-type registry (extractors.py, next to this script)
+sys.path.insert(0, _SCRIPT_DIR)
+from extractors import (ExtractorsMixin, FILE_TYPES, GLOBAL_FINDINGS, FINDING_LABELS,  # noqa: E402
+                        file_type_categories, resolve_file_types)
 
 # Network tools
 import dns.exception
@@ -472,6 +472,7 @@ DEFAULT_MAX_FILE_MB = 100
 MAX_PAGE_BYTES = 10 * 1024 * 1024
 MAX_PDF_TEXT_PAGES = 300
 MAX_ZIP_MEMBER_BYTES = 50 * 1024 * 1024
+MAX_TEXT_SCAN_CHARS = 20 * 1024 * 1024
 EXIFTOOL_BATCH_SIZE = 100
 
 
@@ -545,6 +546,25 @@ def create_run_dir(base_dir, client, target_label):
         except FileExistsError:
             continue
     raise RuntimeError("could not allocate a run directory")
+
+
+def describe_file_types(selected):
+    """Compact description of a type selection for run.json: 'all', or full categories
+    plus any individually selected extensions."""
+    selected = set(selected)
+    if selected == set(FILE_TYPES):
+        return "all"
+    parts = []
+    for category in file_type_categories():
+        exts = set(category['extensions'])
+        chosen = exts & selected
+        if chosen == exts:
+            parts.append(category['key'])
+        elif len(chosen) > len(exts) / 2:
+            parts.append(f"{category['key']} except {','.join(sorted(exts - chosen))}")
+        else:
+            parts.extend(sorted(chosen))
+    return parts
 
 
 def target_label_for(url=None, local_dir=None):
@@ -688,11 +708,11 @@ _KNOWN_TLDS = {
     'museum', 'mobi', 'asia', 'jobs', 'tel', 'travel', 'app', 'dev', 'cloud', 'tech', 'online',
     'site', 'xyz', 'top', 'club', 'shop', 'store', 'blog', 'news', 'live', 'life', 'world',
     'today', 'company', 'global', 'group', 'email', 'network', 'systems', 'solutions', 'services',
-    'agency', 'digital', 'media', 'studio', 'design', 'software', 'host', 'website', 'space',
+    'agency', 'digital', 'media', 'studio', 'design', 'software', 'website', 'space',
     'link', 'zone', 'center', 'consulting', 'partners', 'finance', 'financial', 'bank',
     'insurance', 'capital', 'health', 'care', 'law', 'legal', 'energy', 'security', 'ventures',
     'academy', 'school', 'university', 'college', 'industries', 'international', 'solar',
-    'works', 'technology', 'support', 'gmbh', 'ltd', 'llc', 'inc', 'army', 'navy', 'arpa',
+    'works', 'technology', 'support', 'gmbh', 'ltd', 'llc', 'inc', 'army', 'navy',
     # Internal / pseudo TLDs - high-value findings in document metadata
     'local', 'corp', 'internal', 'intranet', 'lan', 'home', 'localdomain', 'priv', 'private',
     'domain', 'ad', 'test', 'example', 'int', 'office', 'site', 'loc', 'dmz', 'prod', 'stage',
@@ -700,7 +720,8 @@ _KNOWN_TLDS = {
 
 _FILE_EXT_LIKE_TLDS = {
     'py', 'md', 'sh', 'pl', 'rs', 'so', 'ps', 'cs', 'ts', 'go', 'rb', 'db', 'gz', 'xz', 'bz',
-    'vb', 'fs', 'ml', 'hs', 'pm', 'mk', 'js', 'tf', 'sc', 'mo', 'po', 'ui', 'cf', 'gs',
+    'vb', 'fs', 'ml', 'hs', 'pm', 'mk', 'js', 'tf', 'sc', 'mo', 'po', 'ui', 'cf', 'gs', 'mf', 'cs', 'rc',
+    'md', 'ps', 'nl', 'ms', 'ad',
 }
 
 _DOMAIN_RE = re.compile(
@@ -712,7 +733,31 @@ _URL_RE = re.compile(r'https?://[^\s<>"\'()\[\]{}]+', re.IGNORECASE)
 _WIN_PATH_RE = re.compile(r'(?<![A-Za-z])[A-Za-z]:\\(?:[^\\/:*?"<>|\r\n]+\\)*[^\\/:*?"<>|\r\n\s]*')
 _UNC_PATH_RE = re.compile(r'\\\\[A-Za-z0-9._$\-]+(?:\\[^\\/:*?"<>|\r\n]+)*\\[^\\/:*?"<>|\r\n\s]+')
 _UNIX_HOME_RE = re.compile(r'(?:/home|/Users)/([A-Za-z0-9._\-]{2,32})/')
-_IPV4_RE = re.compile(r'\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b')
+# Dotted quads that are really version numbers ("LibreOffice/24.2.7.2", "v1.0.0.3", "1.2.3.4.5")
+_IPV4_RE = re.compile(r'(?<![\w./$-])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![\w.]*\d)(?!\.\d)')
+_VERSION_CONTEXT_RE = re.compile(r'\b(?:version|ver|build|release|rev|v)\s*[:=]?\s*$', re.IGNORECASE)
+
+
+# Schema/namespace hosts that appear in nearly every XMP, OOXML, SVG and ODF file
+_NOISE_DOMAINS = (
+    'w3.org', 'purl.org', 'ns.adobe.com', 'adobe.com', 'openxmlformats.org', 'schemas.microsoft.com',
+    'schemas.openxmlformats.org', 'microsoft.com/office', 'iptc.org', 'cipa.jp', 'oasis-open.org',
+    'xmlsoap.org', 'inkscape.org', 'sodipodi.sourceforge.net', 'creativecommons.org', 'apple.com/dtds',
+    'openoffice.org', 'libreoffice.org', 'ns.useplus.org', 'aiim.org', 'npes.org', 'idpf.org',
+    'topografix.com', 'opengis.net', 'google.com/kml', 'earth.google.com', 'xmlns.com', 'schemas.android.com',
+    'java.sun.com', 'xmlns.jcp.org', 'maven.apache.org', 'json-schema.org', 'schema.org',
+)
+
+
+def is_noise_domain(domain):
+    domain = (domain or '').lower()
+    return any(domain == d or domain.endswith('.' + d) for d in _NOISE_DOMAINS if '/' not in d)
+
+
+def is_noise_url(url):
+    lowered = url.lower().split('://', 1)[-1]
+    return any(lowered.startswith(d) or lowered.startswith('www.' + d) for d in _NOISE_DOMAINS) or \
+        is_noise_domain(urlparse(url).hostname or '')
 
 
 def plausible_domain(candidate, strong=False):
@@ -989,14 +1034,13 @@ class ChromeSession:
                 pass
 
 
-class Sidikjari:
-    # Extensions never worth requesting while crawling (not HTML, not analyzed)
+class Sidikjari(ExtractorsMixin):
+    _parse_gps = staticmethod(parse_gps_coordinate)
+    _sanitize_filename = staticmethod(sanitize_filename)
+
+    # Web assets never worth requesting while crawling (not pages, no useful metadata)
     SKIP_CRAWL_EXTENSIONS = {
-        'zip', 'rar', '7z', 'gz', 'tgz', 'bz2', 'xz', 'tar', 'iso', 'img', 'dmg', 'exe', 'msi',
-        'bin', 'apk', 'deb', 'rpm', 'mp3', 'mp4', 'm4a', 'm4v', 'avi', 'mov', 'mkv', 'wmv',
-        'flv', 'webm', 'wav', 'ogg', 'flac', 'woff', 'woff2', 'ttf', 'otf', 'eot', 'css', 'js',
-        'svg', 'ico', 'webp', 'bmp', 'tif', 'tiff', 'doc', 'xls', 'ppt', 'json', 'xml', 'rss',
-        'txt', 'map',
+        'css', 'js', 'mjs', 'cjs', 'woff', 'woff2', 'ttf', 'otf', 'eot', 'ico', 'cur', 'htc', 'less', 'scss',
     }
 
     USER_AGENTS = {
@@ -1010,7 +1054,7 @@ class Sidikjari:
 
     def __init__(self, target_url=None, output_dir="output", depth=2, threads=10, time_delay=0.0,
                  user_agent="default", verify_tls=False, max_file_mb=DEFAULT_MAX_FILE_MB,
-                 timeout=15, client=None, screenshot_timeout=20, map_tiles=True):
+                 timeout=15, client=None, screenshot_timeout=20, map_tiles=True, file_types=None):
         if target_url and not target_url.startswith(('http://', 'https://')):
             target_url = f'https://{target_url}'
 
@@ -1063,18 +1107,14 @@ class Sidikjari:
 
         self.exiftool_path = shutil.which('exiftool') or "exiftool"
 
-        # File extensions to analyze
-        self.interesting_extensions = {
-            'pdf': self.extract_pdf_metadata,
-            'docx': self.extract_docx_metadata,
-            'xlsx': self.extract_xlsx_metadata,
-            'pptx': self.extract_pptx_metadata,
-            'jpg': self.extract_image_metadata,
-            'jpeg': self.extract_image_metadata,
-            'png': self.extract_image_metadata,
-            'gif': self.extract_image_metadata,
-            'csv': self.extract_csv_metadata
-        }
+        # File extensions to analyze (all registered types unless a selection was given)
+        selected = set(file_types) if file_types else resolve_file_types()
+        unknown = selected - set(FILE_TYPES)
+        if unknown:
+            raise ValueError(f"unknown file types: {', '.join(sorted(unknown))}")
+        self.selected_file_types = selected
+        self.interesting_extensions = {ext: getattr(self, FILE_TYPES[ext][0]) for ext in selected}
+        self._init_extractor_state()
 
         os.makedirs(self.output_dir, exist_ok=True)
 
@@ -1230,6 +1270,7 @@ class Sidikjari:
                 return []
             content_type = response.headers.get('Content-Type', '').lower()
             if 'html' not in content_type:
+                self._capture_document_response(final_url, response, content_type)
                 return []
             body = self._read_capped(response, MAX_PAGE_BYTES)
         if body is None:
@@ -1745,7 +1786,8 @@ class Sidikjari:
     def download_documents(self):
         """Wait for the downloads queued during the crawl (queueing any not yet started)."""
         self._start_download_pool()
-        for url in sorted(self.document_urls):
+        captured = {self.source_urls.get(fp) for fp in self.file_paths}
+        for url in sorted(self.document_urls - captured):
             self._queue_download(url)
         with self._lock:
             futures = dict(self._download_futures)
@@ -1777,33 +1819,50 @@ class Sidikjari:
         """Downloads a single document (streamed, size-capped). Returns local path or None."""
         if self.cancel_event.is_set():
             return None
-        file_path = os.path.join(output_dir, self._local_filename(url))
-        temp_path = file_path + ".part"
         try:
             response = self._http_get(url, timeout=self.timeout)
         except requests.RequestException as e:
             self.log.warning(f"Failed to download {url}: {e}")
             return None
+        with response:
+            if response.status_code != 200:
+                self.log.warning(f"Failed to download {url}, status code: {response.status_code}")
+                return None
+            return self._store_response(url, response, output_dir)
 
+    @staticmethod
+    def _response_filename(response, url):
+        """Filename from Content-Disposition, else the URL path."""
+        disposition = response.headers.get('Content-Disposition', '')
+        match = (re.search(r"filename\*\s*=\s*(?:[\w-]+'[^']*')?([^;]+)", disposition, re.I)
+                 or re.search(r'filename\s*=\s*"?([^";]+)"?', disposition, re.I))
+        if match:
+            return os.path.basename(unquote(match.group(1).strip().strip('"')).replace('\\', '/'))
+        return unquote(os.path.basename(urlparse(url).path))
+
+    def _store_response(self, url, response, output_dir, filename=None):
+        """Stream an open 200 response to disk. Returns the local path or None."""
+        length = response.headers.get('Content-Length')
+        if length and length.isdigit() and int(length) > self.max_file_bytes:
+            self.log.warning(f"Skipping {url}: {int(length)} bytes exceeds --max-file-size")
+            return None
+        name = filename or self._response_filename(response, url) or "document"
+        digest = hashlib.sha1(url.encode('utf-8')).hexdigest()[:10]
+        file_path = os.path.join(output_dir, f"{digest}_{sanitize_filename(name)}")
+        temp_path = file_path + ".part"
         try:
-            with response:
-                if response.status_code != 200:
-                    self.log.warning(f"Failed to download {url}, status code: {response.status_code}")
-                    return None
-                length = response.headers.get('Content-Length')
-                if length and length.isdigit() and int(length) > self.max_file_bytes:
-                    self.log.warning(f"Skipping {url}: {int(length)} bytes exceeds --max-file-size")
-                    return None
-                written = 0
-                with open(temp_path, 'wb') as fh:
-                    for chunk in response.iter_content(chunk_size=65536):
-                        if self.cancel_event.is_set():
-                            raise ValueError("cancelled")
-                        written += len(chunk)
-                        if written > self.max_file_bytes:
-                            raise ValueError("exceeds --max-file-size")
-                        fh.write(chunk)
-                last_modified = response.headers.get('Last-Modified')
+            written = 0
+            with open(temp_path, 'wb') as fh:
+                for chunk in response.iter_content(chunk_size=65536):
+                    if self.cancel_event.is_set():
+                        raise ValueError("cancelled")
+                    written += len(chunk)
+                    if written > self.max_file_bytes:
+                        raise ValueError("exceeds --max-file-size")
+                    fh.write(chunk)
+            ext = os.path.splitext(file_path)[1].lower().lstrip('.')
+            if ext not in ('htm', 'html', 'xml', 'txt', 'svg', 'rss', 'atom') and self._looks_like_html(temp_path):
+                raise ValueError("server returned an HTML page instead of the file (soft 404 / login page)")
             os.replace(temp_path, file_path)
         except (requests.RequestException, OSError, ValueError) as e:
             self.log.warning(f"Failed to download {url}: {e}")
@@ -1811,6 +1870,7 @@ class Sidikjari:
                 os.remove(temp_path)
             return None
 
+        last_modified = response.headers.get('Last-Modified')
         with self._lock:
             self.source_urls[file_path] = url
             if last_modified:
@@ -1818,25 +1878,66 @@ class Sidikjari:
         self.log.info(f"Downloaded {url} to {file_path}")
         return file_path
 
+    @staticmethod
+    def _looks_like_html(path):
+        try:
+            with open(path, 'rb') as fh:
+                head = fh.read(512).lstrip().lower()
+        except OSError:
+            return False
+        return head.startswith((b'<!doctype html', b'<html', b'<head', b'<body'))
+
+    def _capture_document_response(self, url, response, content_type):
+        """A crawled link answered with a file (e.g. /download.aspx?id=7 -> PDF): keep it,
+        named from Content-Disposition or the MIME type, without fetching it again."""
+        import mimetypes
+        name = self._response_filename(response, url)
+        ext = os.path.splitext(name)[1].lower().lstrip('.')
+        if ext not in self.interesting_extensions:
+            guessed = (mimetypes.guess_extension(content_type.split(';')[0].strip()) or '').lstrip('.')
+            guessed = {'jpe': 'jpg', 'jpeg': 'jpg', 'ksh': 'txt', 'bat': 'txt'}.get(guessed, guessed)
+            if guessed not in self.interesting_extensions:
+                return
+            name = f"{name or 'document'}.{guessed}"
+        with self._lock:
+            if url in self.document_urls:
+                return
+            self.document_urls.add(url)
+        self.log.info(f"Found document to analyze: {url} ({os.path.splitext(name)[1].lstrip('.')}, served as {content_type or 'unknown type'})")
+        documents_dir = os.path.join(self.output_dir, "documents")
+        os.makedirs(documents_dir, exist_ok=True)
+        file_path = self._store_response(url, response, documents_dir, filename=name)
+        if file_path:
+            with self._lock:
+                self.file_paths.add(file_path)
+
     # ------------------------------------------------------------------
     # Metadata extraction
     # ------------------------------------------------------------------
 
     def extract_all_metadata(self):
-        """Extracts metadata from all downloaded files"""
+        """Extracts metadata from all downloaded files, then from anything those files
+        contained (archive members, attachments, embedded objects), up to the depth limit."""
         files = sorted(self.file_paths)
         self.log.info(f"{Fore.GREEN}Extracting metadata from {len(files)} files{Style.RESET_ALL}")
-
-        exif_results = self._run_exiftool_batch(files)
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=self.threads) as executor:
-            futures = {executor.submit(self._process_file, fp, exif_results.get(fp)): fp for fp in files}
-            for future in concurrent.futures.as_completed(futures):
-                file_path = futures[future]
-                try:
-                    future.result()
-                except Exception as e:
-                    self.log.error(f"Error processing {file_path}: {e}")
+        level = 0
+        while files and not self.cancel_event.is_set():
+            exif_results = self._run_exiftool_batch(files)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=self.threads) as executor:
+                futures = {executor.submit(self._process_file, fp, exif_results.get(fp)): fp for fp in files}
+                for future in concurrent.futures.as_completed(futures):
+                    file_path = futures[future]
+                    try:
+                        future.result()
+                    except Exception as e:
+                        self.log.error(f"Error processing {file_path}: {e}")
+                        self.log.debug("traceback", exc_info=True)
+            files = sorted(self._take_container_children())
+            if files:
+                level += 1
+                with self._lock:
+                    self.file_paths.update(files)
+                self.log.info(f"Analyzing {len(files)} file(s) extracted from containers (level {level})")
 
         self._analyze_metadata()
 
@@ -1846,7 +1947,8 @@ class Sidikjari:
             'file_path': file_path,
             'file_size': os.path.getsize(file_path),
             'file_type': extension,
-            'source_url': self.source_urls.get(file_path),
+            'source_url': self.source_urls.get(file_path) or self._container_info.get(file_path, {}).get('source'),
+            'container': os.path.basename(self._container_info[file_path]['parent']) if file_path in self._container_info else None,
             'server_last_modified': self.server_last_modified.get(file_path),
             'creation_date': None,
             'modification_date': None,
@@ -1866,7 +1968,8 @@ class Sidikjari:
             'gps_data': None,
             'device_info': None,
             'all_metadata': {},
-            'exiftool_metadata': {}
+            'exiftool_metadata': {},
+            'findings': {},
         }
 
     def _doc(self, file_path):
@@ -1890,6 +1993,8 @@ class Sidikjari:
 
     def _add_user(self, file_path, value):
         value = self._clean_value(value)
+        if value:
+            value = value.strip('\'" ') or None
         if not value:
             return
         with self._lock:
@@ -2058,7 +2163,8 @@ class Sidikjari:
 
         # Office Application/AppVersion are handled by _extract_ooxml_properties
         software_fields = ['Software', 'Producer', 'CreatorTool', 'Generator', 'SourceProgram',
-                           'PDF:Producer', 'XMP:CreatorTool']
+                           'PDF:Producer', 'XMP:CreatorTool', 'HistorySoftwareAgent', 'AppName',
+                           'Encoder', 'WritingApp', 'MuxingApp', 'ProcessingSoftware', 'HostComputer']
         for field in software_fields:
             for value in values_of(field):
                 self._add_software(file_path, value)
@@ -2066,6 +2172,24 @@ class Sidikjari:
         company = self._get_nested_field(metadata, 'Company')
         if company and not record['company']:
             record['company'] = self._clean_value(company)
+
+        # Every remaining string value can carry paths, addresses or hostnames
+        # (Template, Comments, HyperlinkBase, XMP history, DSC headers, ...)
+        for group, values in metadata.items():
+            if group in ('SourceFile', 'File', 'ExifTool', 'System') or not isinstance(values, (dict, str, list)):
+                continue
+            if isinstance(values, dict):
+                for key, value in values.items():
+                    if key.endswith(('DocumentID', 'InstanceID', 'Namespace')) or key in ('XMPToolkit',) \
+                            or re.search(r'version|build', key, re.IGNORECASE):
+                        continue
+                    self._scan_value(file_path, value)
+            else:
+                self._scan_value(file_path, values)
+        for key in ('Template', 'HyperlinkBase', 'LinkedFile', 'DerivedFromFilePath', 'IngredientsFilePath'):
+            value = self._get_nested_field(metadata, key)
+            if value and str(value).lower() not in ('normal.dotm', 'normal.dot', 'normal'):
+                self._add_finding(file_path, 'external_references', f"{key}: {value}")
 
         for field in ['Title', 'DocumentName', 'Headline', 'ObjectName']:
             value = self._get_nested_field(metadata, field)
@@ -2133,17 +2257,6 @@ class Sidikjari:
                 return group_data[field_path]
         return None
 
-    def extract_csv_metadata(self, file_path):
-        """Extract metadata from CSV files"""
-        try:
-            with open(file_path, 'r', newline='', encoding='utf-8-sig', errors='replace') as f:
-                for row in csv.reader(f):
-                    for cell in row:
-                        if cell:
-                            self._extract_from_text(cell, file_path)
-        except (OSError, csv.Error) as e:
-            self.log.error(f"Error extracting CSV metadata from {file_path}: {e}")
-
     @staticmethod
     def _format_pdf_date(value):
         """D:YYYYMMDDHHmmSS... -> YYYY-MM-DD HH:MM:SS"""
@@ -2205,8 +2318,72 @@ class Sidikjari:
             if page_count > MAX_PDF_TEXT_PAGES:
                 self.log.info(f"{file_path}: text extracted from first {MAX_PDF_TEXT_PAGES} of {page_count} pages")
             self.document_content[file_path] = "\n".join(extracted_text)[:2000]
+            self._pdf_internals(file_path, reader, page_count)
         except Exception as e:
             self.log.error(f"Error extracting PDF metadata from {file_path}: {e}")
+        self._pdf_raw_markers(file_path)
+
+    def _pdf_internals(self, file_path, reader, page_count):
+        """Attachments, form fields and link targets."""
+        try:
+            for name, contents in (reader.attachments or {}).items():
+                for data in contents:
+                    self._add_finding(file_path, 'attachments', f"{name} ({len(data)} bytes)")
+                    self._emit_member(file_path, name, data=data)
+        except Exception as e:
+            self.log.debug(f"PDF attachments unreadable in {file_path}: {e}")
+        try:
+            for name in (reader.get_fields() or {}):
+                self._add_finding(file_path, 'form_fields', name)
+        except Exception:
+            pass
+        uris = set()
+        for page_num in range(min(page_count, MAX_PDF_TEXT_PAGES)):
+            try:
+                annots = reader.pages[page_num].get('/Annots') or []
+                for annot in annots:
+                    obj = annot.get_object()
+                    action = obj.get('/A')
+                    action = action.get_object() if action is not None else {}
+                    for key in ('/URI', '/F', '/D'):
+                        target = action.get(key)
+                        if target is not None:
+                            target = target.get_object()
+                            if isinstance(target, dict):
+                                target = target.get('/F') or target.get('/UF')
+                            if isinstance(target, str) and target:
+                                uris.add(target)
+            except Exception:
+                continue
+        for uri in uris:
+            self._add_finding(file_path, 'link_targets', uri)
+            self._extract_from_text(uri, file_path)
+
+    def _pdf_raw_markers(self, file_path):
+        """Incremental-save revisions, JavaScript and launch actions, read from the raw bytes."""
+        counts = {b'%%EOF': 0, b'/JavaScript': 0, b'/JS': 0, b'/Launch': 0, b'/EmbeddedFile': 0, b'/OpenAction': 0}
+        try:
+            with open(file_path, 'rb') as fh:
+                tail = b''
+                while True:
+                    chunk = fh.read(8 << 20)
+                    if not chunk:
+                        break
+                    data = tail + chunk
+                    for marker in counts:
+                        counts[marker] += data.count(marker) - tail.count(marker)
+                    tail = data[-16:]
+        except OSError:
+            return
+        if counts[b'%%EOF'] > 1:
+            self._add_finding(file_path, 'pdf_structure',
+                              f"{counts[b'%%EOF']} incremental revisions (earlier versions are recoverable from the file)")
+        if counts[b'/JavaScript'] or counts[b'/JS']:
+            self._add_finding(file_path, 'pdf_structure', "contains JavaScript")
+        if counts[b'/Launch']:
+            self._add_finding(file_path, 'pdf_structure', "contains /Launch actions")
+        if counts[b'/OpenAction']:
+            self._add_finding(file_path, 'pdf_structure', "has an /OpenAction")
 
     def _extract_ooxml_properties(self, file_path):
         """Read docProps/core.xml and docProps/app.xml from any OOXML (docx/xlsx/pptx) file."""
@@ -2251,86 +2428,14 @@ class Sidikjari:
         except (zipfile.BadZipFile, ET.ParseError, KeyError, OSError) as e:
             self.log.error(f"Error reading Office properties from {file_path}: {e}")
 
-    def extract_docx_metadata(self, file_path):
-        """Extract metadata and text from DOCX files"""
-        self._extract_ooxml_properties(file_path)
-        try:
-            doc = docx.Document(file_path)
-            for para in doc.paragraphs:
-                self._extract_from_text(para.text, file_path)
-            for table in doc.tables:
-                for row in table.rows:
-                    for cell in row.cells:
-                        self._extract_from_text(cell.text, file_path)
-            for section in doc.sections:
-                for part in (section.header, section.footer):
-                    for para in part.paragraphs:
-                        self._extract_from_text(para.text, file_path)
-        except Exception as e:
-            self.log.error(f"Error extracting DOCX text from {file_path}: {e}")
-
-    def extract_xlsx_metadata(self, file_path):
-        """Extract metadata and cell text from XLSX files"""
-        self._extract_ooxml_properties(file_path)
-        wb = None
-        try:
-            wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
-            for sheet in wb.worksheets:
-                for row in sheet.iter_rows(values_only=True):
-                    for value in row:
-                        if isinstance(value, str) and value:
-                            self._extract_from_text(value, file_path)
-        except Exception as e:
-            self.log.error(f"Error extracting XLSX text from {file_path}: {e}")
-        finally:
-            if wb is not None:
-                wb.close()
-
-    def extract_pptx_metadata(self, file_path):
-        """Extract metadata and slide/notes text from PPTX files"""
-        self._extract_ooxml_properties(file_path)
-        text_tag = '{http://schemas.openxmlformats.org/drawingml/2006/main}t'
-        try:
-            with zipfile.ZipFile(file_path) as zf:
-                for info in zf.infolist():
-                    if not re.match(r'ppt/(slides/slide|notesSlides/notesSlide)\d+\.xml$', info.filename):
-                        continue
-                    if info.file_size > MAX_ZIP_MEMBER_BYTES:
-                        continue
-                    root = ET.fromstring(zf.read(info.filename))
-                    for node in root.iter(text_tag):
-                        if node.text:
-                            self._extract_from_text(node.text, file_path)
-        except (zipfile.BadZipFile, ET.ParseError, OSError) as e:
-            self.log.error(f"Error extracting PPTX text from {file_path}: {e}")
-
-    def extract_image_metadata(self, file_path):
-        """Extract EXIF fields via Pillow (GPS and the full tag set come from exiftool)"""
-        try:
-            with Image.open(file_path) as img:
-                exif_data = img.getexif()
-                for tag_id, value in exif_data.items():
-                    tag = TAGS.get(tag_id, tag_id)
-                    if tag in ('Make', 'Model', 'Software'):
-                        self._add_software(file_path, f"{tag}: {self._clean_value(value)}")
-                    elif tag == 'Artist':
-                        self._add_user(file_path, value)
-                    elif tag in ('Copyright', 'ImageDescription', 'XPAuthor', 'XPComment'):
-                        if isinstance(value, bytes):
-                            value = value.decode('utf-16-le' if str(tag).startswith('XP') else 'utf-8', errors='ignore')
-                        if isinstance(value, str):
-                            self._extract_from_text(value, file_path)
-                            if tag == 'XPAuthor':
-                                self._add_user(file_path, value)
-        except Exception as e:
-            self.log.error(f"Error extracting image metadata from {file_path}: {e}")
-
     def _extract_from_text(self, text, file_path=None):
         """Extract emails, URLs, domains, paths, usernames and IPs from text."""
         if not text or not isinstance(text, str):
             return
         record = self._doc(file_path) if file_path else None
         found = defaultdict(set)
+        if len(text) > MAX_TEXT_SCAN_CHARS:
+            text = text[:MAX_TEXT_SCAN_CHARS]
 
         for email in _EMAIL_RE.findall(text):
             email = email.strip('.').lower()
@@ -2341,6 +2446,8 @@ class Sidikjari:
 
         for url in _URL_RE.findall(text):
             url = url.rstrip('.,;:')
+            if is_noise_url(url):
+                continue
             found['urls'].add(url)
             domain = plausible_domain(urlparse(url).hostname or '', strong=True)
             if domain:
@@ -2348,7 +2455,7 @@ class Sidikjari:
 
         for candidate in _DOMAIN_RE.findall(text):
             domain = plausible_domain(candidate)
-            if domain:
+            if domain and not is_noise_domain(domain):
                 found['domains'].add(domain)
 
         for path in _WIN_PATH_RE.findall(text) + _UNC_PATH_RE.findall(text):
@@ -2364,7 +2471,10 @@ class Sidikjari:
             if match.group(1).lower() not in ('shared', 'guest'):
                 found['users'].add(match.group(1))
 
-        for ip in _IPV4_RE.findall(text):
+        for match in _IPV4_RE.finditer(text):
+            ip = match.group(0)
+            if _VERSION_CONTEXT_RE.search(text[max(0, match.start() - 12):match.start()]):
+                continue
             try:
                 ip_obj = ipaddress.ip_address(ip)
             except ValueError:
@@ -2765,7 +2875,8 @@ class Sidikjari:
         """Write the HTML report. Every dynamic value is escaped; no external scripts are loaded."""
         documents_by_type = defaultdict(list)
         for file_path, metadata in self.document_metadata.items():
-            documents_by_type[metadata['file_type']].append((file_path, metadata))
+            family = FILE_TYPES.get(metadata['file_type'], (None, 'Other Files'))[1]
+            documents_by_type[family].append((file_path, metadata))
 
         temp_path = report_path + ".tmp"
         try:
@@ -2916,15 +3027,17 @@ class Sidikjari:
 
     def _generate_findings_summary(self, f):
         """Consolidated list of everything discovered across all documents."""
-        if not any((self.users, self.emails, self.software, self.paths, self.internal_domains, self.ip_addresses)):
+        global_sections = [(label, self.findings.get(key)) for key, label in GLOBAL_FINDINGS.items()]
+        if not any((self.users, self.emails, self.software, self.paths, self.internal_domains, self.ip_addresses)) \
+                and not any(items for _, items in global_sections):
             return
         f.write("<div class='section'><h2>DISCOVERED INFORMATION</h2>")
-        for heading, items in (("Users / Authors", self.users),
+        for heading, items in [("Users / Authors", self.users),
                                ("Email Addresses", self.emails),
                                ("Software", self.software),
                                ("File Paths", self.paths),
                                ("Domains", self.internal_domains),
-                               ("IP Addresses", self.ip_addresses)):
+                               ("IP Addresses", self.ip_addresses)] + global_sections:
             if items:
                 f.write(f'<button class="collapsible">{esc(heading)} <span class="document-count">{len(items)}</span></button>')
                 f.write('<div class="document-type-content"><ul>')
@@ -3014,14 +3127,9 @@ class Sidikjari:
             f.write("<p>No document metadata found.</p></div>")
             return
 
-        file_type_names = {
-            'pdf': 'PDF Documents', 'docx': 'Word Documents', 'xlsx': 'Excel Spreadsheets',
-            'pptx': 'PowerPoint Presentations', 'jpg': 'JPEG Images', 'jpeg': 'JPEG Images',
-            'png': 'PNG Images', 'gif': 'GIF Images', 'csv': 'CSV Files'
-        }
         for file_type in sorted(documents_by_type, key=lambda x: (-len(documents_by_type[x]), x)):
             documents = sorted(documents_by_type[file_type], key=lambda item: item[1]['filename'].lower())
-            display_name = file_type_names.get(file_type, f"{file_type.upper()} Files")
+            display_name = file_type
             f.write(f'<button class="collapsible">{esc(display_name)} <span class="document-count">{len(documents)}</span></button>')
             f.write('<div class="document-type-content">')
 
@@ -3032,6 +3140,9 @@ class Sidikjari:
                 if metadata.get('source_url'):
                     url = metadata['source_url']
                     f.write(f"<p>Source: <a href='{safe_href(url)}' target='_blank' rel='noopener noreferrer'>{esc(url)}</a></p>")
+                rows.append(('File Type', metadata['file_type'].upper()))
+                if metadata.get('container'):
+                    rows.append(('Extracted From', metadata['container']))
                 rows.append(('File Size', f"{metadata['file_size']} bytes"))
                 for key, label in (('title', 'Title'), ('subject', 'Subject'), ('company', 'Company'),
                                    ('creation_date', 'Creation Date'), ('modification_date', 'Modification Date'),
@@ -3047,6 +3158,15 @@ class Sidikjari:
                 self._write_list(f, "Domains Found in Document", metadata.get('found_hostnames'))
                 self._write_list(f, "Paths Found in Document", metadata.get('found_paths'))
                 self._write_list(f, "IP Addresses Found in Document", metadata.get('found_ip_addresses'))
+
+                for category in sorted(metadata.get('findings') or {}, key=lambda c: FINDING_LABELS.get(c, c)):
+                    value = metadata['findings'][category]
+                    label = FINDING_LABELS.get(category, category.replace('_', ' ').title())
+                    if isinstance(value, dict):
+                        f.write(f"<h4>{esc(label)}</h4>")
+                        self._write_kv_rows(f, sorted(value.items()), table_class='metadata-table')
+                    else:
+                        self._write_list(f, label, value)
 
                 gps_data = metadata.get('gps_data')
                 if gps_data:
@@ -3513,6 +3633,7 @@ class Sidikjari:
             "paths": len(self.paths),
             "domains": len(self.internal_domains),
             "ip_addresses": len(self.ip_addresses),
+            **{key: len(self.findings.get(key, ())) for key in GLOBAL_FINDINGS if self.findings.get(key)},
         }
 
     def _write_run_meta(self, **updates):
@@ -3532,6 +3653,7 @@ class Sidikjari:
                     "user_agent": self.user_agent, "verify_tls": self.verify_tls,
                     "max_file_mb": round(self.max_file_bytes / (1024 * 1024), 2), "timeout": self.timeout,
                     "screenshot_timeout": self.screenshot_timeout, "map_tiles": self.map_tiles,
+                    "file_types": describe_file_types(self.selected_file_types),
                 },
             }
         self.run_meta.update(updates)
@@ -3595,6 +3717,9 @@ class Sidikjari:
         table.add_row("Paths Discovered", str(len(self.paths)))
         table.add_row("Domains Discovered", str(len(self.internal_domains)))
         table.add_row("IP Addresses Found", str(len(self.ip_addresses)))
+        for key, label in GLOBAL_FINDINGS.items():
+            if self.findings.get(key):
+                table.add_row(label, str(len(self.findings[key])))
         console.print(table)
 
 
@@ -3658,6 +3783,12 @@ def build_parser():
                         help="Verify TLS certificates on web requests (off by default for assessment targets)")
     parser.add_argument("--no-map-tiles", action="store_true",
                         help="Do not load OpenStreetMap tiles in the report's GPS map (fully offline report)")
+    parser.add_argument("--types", metavar="LIST",
+                        help="Only these file types: comma-separated categories and/or extensions "
+                             "(e.g. documents,images or pdf,docx,jpg). Default: all. See --list-types")
+    parser.add_argument("--exclude-types", metavar="LIST",
+                        help="Leave out these categories/extensions (e.g. media,archives or exe,dll)")
+    parser.add_argument("--list-types", action="store_true", help="List file-type categories and extensions, then exit")
     web = parser.add_argument_group("web interface (--web)")
     web.add_argument("--host", default="0.0.0.0", help="Bind address (default: 0.0.0.0, all interfaces)")
     web.add_argument("--interface", "-i", metavar="NAME",
@@ -3677,12 +3808,25 @@ def scan_options_from_args(args):
     """Keyword arguments shared by Sidikjari/LocalSidikjari, from parsed CLI args."""
     return dict(threads=args.threads, time_delay=args.time_delay, user_agent=args.user_agent,
                 verify_tls=args.verify_tls, max_file_mb=args.max_file_size, timeout=args.timeout,
-                screenshot_timeout=args.screenshot_timeout, map_tiles=not args.no_map_tiles)
+                screenshot_timeout=args.screenshot_timeout, map_tiles=not args.no_map_tiles,
+                file_types=resolve_file_types([args.types] if args.types else None,
+                                              [args.exclude_types] if args.exclude_types else None))
 
 
 def main():
     parser = build_parser()
     args = parser.parse_args()
+
+    if args.list_types:
+        for category in file_type_categories():
+            print(f"{category['key']:<13} {category['label']} ({len(category['extensions'])})")
+            print("              " + " ".join(category['extensions']))
+        return
+    try:
+        resolve_file_types([args.types] if args.types else None,
+                           [args.exclude_types] if args.exclude_types else None)
+    except ValueError as e:
+        parser.error(f"--types/--exclude-types: {e}")
 
     if args.threads < 1 or args.depth < 0 or args.time_delay < 0 or args.timeout <= 0 or args.max_file_size <= 0:
         parser.error("--threads must be >= 1; --depth and --time-delay >= 0; --timeout and --max-file-size > 0")

@@ -10,6 +10,8 @@
 
 const S = {
   clients: [],
+  typeCats: [],            // [{key,label,extensions}] from /api/status
+  types: null,             // Set of selected extensions
   selected: null,          // "client/run"
   refreshTimer: null,
   lastRefresh: 0,
@@ -66,6 +68,7 @@ async function loadStatus() {
     if (!ua.options.length) {
       for (const name of st.user_agents) ua.append(el("option", { value: name, text: name }));
     }
+    if (!S.typeCats.length && st.file_types) buildTypes(st.file_types);
   } catch (e) { toast(e.message, "err"); }
 }
 
@@ -169,6 +172,87 @@ function scrollLog(force) {
   if (force || $("followLog").checked) log.scrollTop = log.scrollHeight;
 }
 
+/* ---- file-type selector ---- */
+const TYPES_KEY = "sidikjari.fileTypes";
+
+function buildTypes(cats) {
+  S.typeCats = cats;
+  const all = cats.flatMap(c => c.extensions);
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(TYPES_KEY) || "null"); } catch (e) { saved = null; }
+  S.types = new Set(Array.isArray(saved) ? saved.filter(x => all.includes(x)) : all);
+
+  const box = $("typeCats");
+  box.replaceChildren();
+  for (const cat of cats) {
+    const master = el("input", { type: "checkbox", title: "Select all / none in " + cat.label });
+    const count = el("span", { class: "cat-count" });
+    const btnAll = el("button", { type: "button", class: "mini", text: "All" });
+    const btnNone = el("button", { type: "button", class: "mini", text: "None" });
+    const summary = el("summary", {}, master, el("span", { class: "cat-label", text: cat.label }), count,
+                       el("span", { class: "cat-btns" }, btnAll, btnNone));
+    const body = el("div", { class: "cat-body" });
+    for (const ext of cat.extensions) {
+      const cb = el("input", { type: "checkbox" });
+      const chip = el("label", { class: "chip-x", title: "." + ext }, cb, el("span", { text: ext }));
+      chip.dataset.ext = ext;
+      cb.addEventListener("change", () => { cb.checked ? S.types.add(ext) : S.types.delete(ext); syncTypes(); });
+      body.append(chip);
+    }
+    const det = el("details", { class: "cat" }, summary, body);
+    det.dataset.key = cat.key;
+    // clicking controls in the summary must not toggle the <details>
+    for (const ctl of [master, btnAll, btnNone]) ctl.addEventListener("click", (e) => e.stopPropagation());
+    master.addEventListener("change", () => setCat(cat, master.checked));
+    btnAll.addEventListener("click", () => setCat(cat, true));
+    btnNone.addEventListener("click", () => setCat(cat, false));
+    // accordion: opening one category closes the others
+    det.addEventListener("toggle", () => {
+      if (det.open) box.querySelectorAll("details.cat[open]").forEach(d => { if (d !== det) d.open = false; });
+    });
+    box.append(det);
+  }
+  syncTypes();
+}
+
+function setCat(cat, on) {
+  for (const ext of cat.extensions) on ? S.types.add(ext) : S.types.delete(ext);
+  syncTypes();
+}
+
+function setAllTypes(on) {
+  for (const cat of S.typeCats) for (const ext of cat.extensions) on ? S.types.add(ext) : S.types.delete(ext);
+  syncTypes();
+}
+
+function syncTypes() {
+  let total = 0;
+  for (const det of $("typeCats").querySelectorAll("details.cat")) {
+    const cat = S.typeCats.find(c => c.key === det.dataset.key);
+    const n = cat.extensions.filter(e => S.types.has(e)).length;
+    total += cat.extensions.length;
+    const master = det.querySelector("summary input");
+    master.checked = n === cat.extensions.length;
+    master.indeterminate = n > 0 && n < cat.extensions.length;
+    det.querySelector(".cat-count").textContent = n + "/" + cat.extensions.length;
+    for (const chip of det.querySelectorAll(".chip-x")) {
+      const on = S.types.has(chip.dataset.ext);
+      chip.classList.toggle("on", on);
+      chip.querySelector("input").checked = on;
+    }
+  }
+  const counter = $("typesCount");
+  const n = S.types.size;
+  counter.textContent = n === total ? `all ${total}` : `${n} of ${total}`;
+  counter.className = "types-count" + (n === 0 ? " empty" : n < total ? " partial" : "");
+  try { localStorage.setItem(TYPES_KEY, JSON.stringify([...S.types])); } catch (e) { /* storage unavailable */ }
+}
+
+function collapseTypes() {
+  $("typesPanel").open = false;
+  $("typeCats").querySelectorAll("details.cat[open]").forEach(d => { d.open = false; });
+}
+
 /* ---- scan form ---- */
 function syncMode() {
   const mode = document.querySelector('input[name="mode"]:checked').value;
@@ -195,9 +279,13 @@ async function startScan(ev) {
     verify_tls: $("fVerifyTls").checked,
     map_tiles: $("fMapTiles").checked,
   };
+  const total = S.typeCats.reduce((n, c) => n + c.extensions.length, 0);
+  if (S.types && S.types.size === 0) { toast("Select at least one file type", "err"); btn.disabled = false; return; }
+  if (S.types && S.types.size < total) body.file_types = [...S.types];
   try {
     const r = await post("/api/scan", body);
     toast("Scan started: " + r.client_slug + "/" + r.run, "ok");
+    collapseTypes();
     $("fTarget").value = "";
     await loadRuns();
     await selectRun(r.client_slug + "/" + r.run);
@@ -255,6 +343,12 @@ document.addEventListener("DOMContentLoaded", () => {
   $("scanForm").addEventListener("submit", startScan);
   $("btnCancel").addEventListener("click", cancelRun);
   $("runFilter").addEventListener("input", renderRuns);
+  $("typesAll").addEventListener("click", () => setAllTypes(true));
+  $("typesNone").addEventListener("click", () => setAllTypes(false));
+  // the type panel folds away when focus moves elsewhere in the page
+  document.addEventListener("click", (e) => {
+    if ($("typesPanel").open && !$("typesPanel").contains(e.target)) collapseTypes();
+  });
   syncMode();
   loadStatus();
   loadRuns();

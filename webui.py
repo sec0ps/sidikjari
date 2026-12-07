@@ -140,7 +140,8 @@ class AppState:
         options = dict(threads=params["threads"], time_delay=params["time_delay"],
                        user_agent=params["user_agent"], verify_tls=params["verify_tls"],
                        max_file_mb=params["max_file_size"], timeout=params["timeout"],
-                       screenshot_timeout=params["screenshot_timeout"], map_tiles=params["map_tiles"])
+                       screenshot_timeout=params["screenshot_timeout"], map_tiles=params["map_tiles"],
+                       file_types=params["file_types"])
         if params["mode"] == "url":
             scanner = SJ.Sidikjari(target_url=params["target"], output_dir=run_path, depth=params["depth"],
                                    client=client, **options)
@@ -414,6 +415,7 @@ def r_status(req):
         "running": len(APP.running_jobs()),
         "max_jobs": APP.max_jobs,
         "user_agents": list(SJ.Sidikjari.USER_AGENTS.keys()) + ["random"],
+        "file_types": SJ.file_type_categories(),
     })
 
 
@@ -430,6 +432,17 @@ def _num(data, key, default, lo, hi, cast=float):
     if not lo <= value <= hi:
         raise ValueError(f"{key} must be between {lo} and {hi}")
     return value
+
+
+def _file_types(value):
+    """None/missing -> all types; otherwise a non-empty list of extensions or category keys."""
+    if value is None:
+        return None
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ValueError("file_types must be a list of extensions")
+    if not value:
+        raise ValueError("select at least one file type")
+    return SJ.resolve_file_types([",".join(value)])
 
 
 @route("POST", r"/api/scan")
@@ -464,6 +477,7 @@ def r_scan(req):
             "user_agent": user_agent,
             "verify_tls": bool(data.get("verify_tls", False)),
             "map_tiles": bool(data.get("map_tiles", True)),
+            "file_types": _file_types(data.get("file_types")),
         }
         slug, run = APP.start_job(params)
     except ValueError as e:

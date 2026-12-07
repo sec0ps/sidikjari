@@ -130,6 +130,28 @@ Reports open under a sandboxing Content-Security-Policy: they run in an opaque o
 
 Plain HTTP sends the token in clear text. On untrusted networks use `--tls-cert`/`--tls-key`, an SSH tunnel, or restrict the listener with `--interface tun0` (or `--host <address>`).
 
+### Supported File Types
+
+244 extensions in nine categories (`--list-types` prints them all). Every file goes through one batched ExifTool pass; a format-specific extractor then adds what ExifTool does not read. Text from every format is scanned for email addresses, URLs, hostnames, Windows/UNC/home-directory paths, usernames in those paths, and IP addresses.
+
+| Category (`--types` key) | Formats | Extracted beyond ExifTool |
+| --- | --- | --- |
+| Office & Documents (`documents`) | docx/docm/dotx/dotm, xlsx/xlsm/xltx/xltm/xlsb, pptx/pptm/potx/ppsx, vsdx, doc/dot/xls/xlt/ppt/pps/pot/vsd/pub/mpp, rtf, odt/ods/odp/odg, pages/key/numbers, epub, pdf | Body text, comments and notes; comment and tracked-change authors; `people.xml` account IDs (SIDs, UPNs); custom properties and Microsoft sensitivity labels with tenant IDs; external relationships (attached templates, linked files, SharePoint URLs); original save path (`absPath`); printer names; VBA/StarBasic macros; embedded objects and images (analyzed as documents); RTF info group, templates and `\objdata`; PDF attachments, form-field names, link targets, incremental revisions, JavaScript/launch actions |
+| Images & Design (`images`) | jpg, png, gif, tif, webp, bmp, heic/heif, avif, psd, camera RAW (cr2/cr3/nef/arw/dng/orf/rw2/raf/...), svg, ai, eps, ps, indd, idml, dwg, dxf | EXIF/XMP/IPTC incl. GPS, device and serial numbers, PNG text chunks; SVG `sodipodi:docname`/`inkscape:export-filename` paths, generator, embedded rasters; EPS `%%For`/`%%Creator`; InDesign linked files |
+| Audio & Video (`media`) | mp4, mov, m4v, 3gp, avi, mkv, webm, wmv, mp3, m4a, wav, flac, ogg, ... | Container tags, encoder/writing app, author, device, QuickTime GPS |
+| GPS & Maps (`gps`) | kml, kmz, gpx | Coordinates (mapped), creator software, author, placemark text |
+| Archives & Packages (`archives`) | zip, jar/war/ear, apk/aab, ipa, msix/appx, nupkg, whl, vsix, xpi, crx, tar/tgz/gz/bz2/xz, 7z, rar, cab, iso, dmg, rpm, deb | Listing with timestamps, archive comments, tar owners; members extracted and analyzed; `MANIFEST.MF` (`Built-By`, `Created-By`), nuspec/package.json/PKG-INFO authors, `Info.plist` build machine, Appx publisher, signer certificates, Debian maintainer, RPM build host |
+| Executables & Installers (`executables`) | exe, dll, sys, ocx, cpl, scr, msi, msp, mst | Version resource (company, product, original filename), Authenticode signer, PDB debug paths, build directories, MSI summary (author, last saved by) |
+| Email (`email`) | eml, emlx, mbox, msg | From/To/Cc names and addresses, `Received` chain (internal mail servers and IPs), X-Mailer, Microsoft 365 tenant ID, Exchange headers, attachments (analyzed as documents) |
+| Text, Data & Config (`text`) | txt, log, csv, xml, json, source maps, ini/cfg/conf, yaml, toml, properties, sql, reg, ps1, bat, sh, rss/atom, plist, ... | Structured parsing for JSON, XML, plist and source maps (`sources` paths); registry-export unescaping |
+| Certificates (`certificates`) | crt, cer, pem, der, p7b | Subject, issuer, validity, SAN hostnames and emails |
+
+Containers are expanded up to three levels deep (a photo inside a .docx inside a .zip is analyzed), with per-member size limits from `--max-file-size`, a 500-member cap and a compression-ratio check against zip bombs.
+
+When a crawled link without a document extension answers with a file (e.g. `/download.aspx?id=7` serving a PDF), it is kept under its `Content-Disposition` name without a second request. Downloads that turn out to be HTML (soft 404s, login pages) are discarded.
+
+In the web console, the **File types** panel under the scan form lists the same categories. Each has a tri-state checkbox, All/None buttons and per-extension toggles; opening one category closes the others, and the panel folds away when you click elsewhere. The selection is remembered in the browser.
+
 ### Screenshots
 
 Chrome is driven over its DevTools pipe (`--remote-debugging-pipe`; no WebDriver, no listening debug port). Each page gets `--screenshot-timeout` seconds (default 20) to fire its load event; pages that never finish loading (long-polling, beacons, cookie-detection redirects) are captured as rendered when the deadline passes instead of failing. Form pages are captured full-height, up to 12,000 px. Windows falls back to Chrome's `--screenshot` switch.
@@ -151,6 +173,9 @@ Scans:
 - `--max-file-size`: Skip documents larger than this many MB (default: 100)
 - `--verify-tls`: Verify TLS certificates on web requests (off by default so self-signed assessment targets still crawl)
 - `--no-map-tiles`: Omit OpenStreetMap tiles from the GPS map so the report makes no network requests when opened
+- `--types`: Only these file types: comma-separated categories and/or extensions, e.g. `documents,images` or `pdf,docx,jpg` (default: all)
+- `--exclude-types`: Leave out categories/extensions, e.g. `media,archives` or `exe,dll`
+- `--list-types`: Print every category and its extensions, then exit
 - `--verbose`, `-v`: Debug logging
 - `--version`: Print the version
 
