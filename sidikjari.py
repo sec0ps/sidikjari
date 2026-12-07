@@ -1054,7 +1054,8 @@ class Sidikjari(ExtractorsMixin):
 
     def __init__(self, target_url=None, output_dir="output", depth=2, threads=10, time_delay=0.0,
                  user_agent="default", verify_tls=False, max_file_mb=DEFAULT_MAX_FILE_MB,
-                 timeout=15, client=None, screenshot_timeout=20, map_tiles=True, file_types=None):
+                 timeout=15, client=None, screenshot_timeout=20, map_tiles=True, file_types=None,
+                 make_report=True, screenshots=True):
         if target_url and not target_url.startswith(('http://', 'https://')):
             target_url = f'https://{target_url}'
 
@@ -1101,6 +1102,8 @@ class Sidikjari(ExtractorsMixin):
         self._rate_limiter = RateLimiter(self.time_delay)
         self._allowed_hosts = set()
         self.map_tiles = bool(map_tiles)
+        self.make_report = bool(make_report)
+        self.screenshots = bool(screenshots)
 
         if not self.verify_tls:
             urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -1355,6 +1358,13 @@ class Sidikjari(ExtractorsMixin):
     def _capture_site_screenshots(self):
         """Landing page plus every page with sensitive forms, in one browser session."""
         if self.cancel_event.is_set() or not self.target_url:
+            return
+        if not self.screenshots:
+            # Forms are still recorded; only their captures are skipped.
+            for url, forms in sorted(self._pending_form_pages.items()):
+                for form in forms:
+                    form['screenshot_path'] = None
+                    self.form_data.append(form)
             return
         host = sanitize_filename(urlparse(self.target_url).netloc or "website")
         landing_path = os.path.join(self.output_dir, "screenshots", f"{host}_screenshot.png")
@@ -3812,12 +3822,16 @@ class Sidikjari(ExtractorsMixin):
             self._checkpoint()
             self.extract_all_metadata()
             self._checkpoint()
-            report_path = self.generate_reports()
-            if report_path:
+            if not self.make_report:
                 status = "completed"
-                self.log.info(f"{Fore.GREEN}Analysis complete! Report available at: {report_path}{Style.RESET_ALL}")
+                self.log.info(f"{Fore.GREEN}Analysis complete (report generation skipped){Style.RESET_ALL}")
             else:
-                self.log.error("Analysis finished but the report could not be generated; see the log for details")
+                report_path = self.generate_reports()
+                if report_path:
+                    status = "completed"
+                    self.log.info(f"{Fore.GREEN}Analysis complete! Report available at: {report_path}{Style.RESET_ALL}")
+                else:
+                    self.log.error("Analysis finished but the report could not be generated; see the log for details")
         except ScanCancelled:
             status = "cancelled"
             self.log.warning("Run cancelled; partial results are in the run folder")
@@ -3918,6 +3932,10 @@ def build_parser():
                         help=f"Skip documents larger than this many MB (default: {DEFAULT_MAX_FILE_MB})")
     parser.add_argument("--verify-tls", action="store_true",
                         help="Verify TLS certificates on web requests (off by default for assessment targets)")
+    parser.add_argument("--no-report", action="store_true",
+                        help="Skip the HTML report; write only results.json, metadata.json and run.json")
+    parser.add_argument("--no-screenshots", action="store_true",
+                        help="Skip landing and form screenshots; forms are still recorded")
     parser.add_argument("--no-map-tiles", action="store_true",
                         help="Do not load OpenStreetMap tiles in the report's GPS map (fully offline report)")
     parser.add_argument("--types", metavar="LIST",
@@ -3946,6 +3964,7 @@ def scan_options_from_args(args):
     return dict(threads=args.threads, time_delay=args.time_delay, user_agent=args.user_agent,
                 verify_tls=args.verify_tls, max_file_mb=args.max_file_size, timeout=args.timeout,
                 screenshot_timeout=args.screenshot_timeout, map_tiles=not args.no_map_tiles,
+                make_report=not args.no_report, screenshots=not args.no_screenshots,
                 file_types=resolve_file_types([args.types] if args.types else None,
                                               [args.exclude_types] if args.exclude_types else None))
 
@@ -4039,7 +4058,7 @@ def main():
         print(f"\n{Fore.YELLOW}Interrupted.{Style.RESET_ALL}")
         sys.exit(130)
     status = scanner.run_meta.get("status")
-    sys.exit(0 if report else (130 if status == "cancelled" else 2))
+    sys.exit(0 if status == "completed" else (130 if status == "cancelled" else 2))
 
 
 if __name__ == "__main__":
