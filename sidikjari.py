@@ -30,102 +30,516 @@
 
 import os
 import sys
+import subprocess
+
+# =============================================================================
+# Virtual environment bootstrap
+# -----------------------------------------------------------------------------
+# Runs before any third-party import. If the interpreter is not inside a venv,
+# creates ./.venv next to this script, installs requirements.txt into it, and
+# re-executes the script with the venv interpreter. If already inside a venv
+# (ours or one the operator activated), installs any missing requirements into
+# it. A SHA-256 of requirements.txt is stored in the venv so an edited
+# requirements file triggers a reinstall on the next run.
+#
+# Environment overrides:
+#   SIDIKJARI_VENV=/path      use this venv location instead of ./.venv
+#   SIDIKJARI_NO_VENV=1       never create/switch venvs; only verify deps
+# =============================================================================
+
+_BOOTSTRAP_FLAG = "SIDIKJARI_BOOTSTRAPPED"
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+_VENV_DIR = os.path.abspath(os.environ.get("SIDIKJARI_VENV", os.path.join(_SCRIPT_DIR, ".venv")))
+_REQUIREMENTS = os.path.join(_SCRIPT_DIR, "requirements.txt")
+_REQ_MARKER_NAME = ".sidikjari-requirements.sha256"
+
+
+def _bootstrap_msg(msg):
+    sys.stderr.write(f"[bootstrap] {msg}\n")
+    sys.stderr.flush()
+
+
+def _venv_python(venv_dir):
+    if os.name == "nt":
+        return os.path.join(venv_dir, "Scripts", "python.exe")
+    return os.path.join(venv_dir, "bin", "python")
+
+
+def _in_any_venv():
+    return sys.prefix != getattr(sys, "base_prefix", sys.prefix) or hasattr(sys, "real_prefix")
+
+
+def _requirements_hash():
+    import hashlib
+    with open(_REQUIREMENTS, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
+def _required_distributions():
+    """Return distribution names from requirements.txt (version specs, extras, markers stripped)."""
+    import re as _re
+    names = []
+    with open(_REQUIREMENTS, "r", encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.split("#", 1)[0].strip()
+            if not line or line.startswith("-"):
+                continue
+            match = _re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)", line)
+            if match:
+                names.append(match.group(1))
+    return names
+
+
+def _missing_distributions():
+    from importlib import metadata
+    missing = []
+    for name in _required_distributions():
+        try:
+            metadata.version(name)
+        except metadata.PackageNotFoundError:
+            missing.append(name)
+    return missing
+
+
+def _create_venv():
+    import venv
+    rebuild = os.path.isdir(_VENV_DIR)
+    _bootstrap_msg(f"{'Rebuilding broken' if rebuild else 'Creating'} virtual environment at {_VENV_DIR}")
+    try:
+        venv.EnvBuilder(with_pip=True, clear=rebuild, upgrade_deps=False).create(_VENV_DIR)
+    except Exception as exc:
+        _bootstrap_msg(f"Virtual environment creation failed: {exc}")
+        _bootstrap_msg(
+            "On Debian/Ubuntu install the venv module first: "
+            f"sudo apt install python3-venv  (or python{sys.version_info.major}.{sys.version_info.minor}-venv)"
+        )
+        sys.exit(1)
+
+
+def _install_requirements(python_exe):
+    _bootstrap_msg(f"Installing dependencies from {os.path.basename(_REQUIREMENTS)}")
+    cmd = [python_exe, "-m", "pip", "install", "--disable-pip-version-check", "-q", "-r", _REQUIREMENTS]
+    result = subprocess.run(cmd)
+    if result.returncode != 0:
+        _bootstrap_msg(f"pip install failed (exit {result.returncode}). Command: {' '.join(cmd)}")
+        sys.exit(1)
+
+
+def _ensure_environment():
+    if not os.path.isfile(_REQUIREMENTS):
+        _bootstrap_msg(f"requirements.txt not found at {_REQUIREMENTS}; skipping dependency bootstrap")
+        return
+
+    opted_out = os.environ.get("SIDIKJARI_NO_VENV", "").strip().lower() in ("1", "true", "yes")
+
+    # Stage 1: get into a venv (re-exec), unless already in one or opted out.
+    if not _in_any_venv() and not opted_out:
+        if os.environ.get(_BOOTSTRAP_FLAG):
+            _bootstrap_msg("Re-exec into the virtual environment did not take effect; aborting to avoid a loop.")
+            sys.exit(1)
+        venv_python = _venv_python(_VENV_DIR)
+        if not os.path.isfile(venv_python):
+            _create_venv()
+        env = dict(os.environ, **{_BOOTSTRAP_FLAG: "1"})
+        script = os.path.abspath(sys.argv[0])
+        args = [venv_python, script] + sys.argv[1:]
+        if os.name == "nt":
+            # os.execv on Windows spawns a detached child; run and propagate the exit code instead.
+            sys.exit(subprocess.call(args, env=env))
+        os.execve(venv_python, args, env)
+
+    # Stage 2: running in the final interpreter. Make sure requirements are present.
+    missing = _missing_distributions()
+
+    if opted_out and not _in_any_venv():
+        if missing:
+            _bootstrap_msg(f"SIDIKJARI_NO_VENV is set and these packages are missing: {', '.join(missing)}")
+            _bootstrap_msg(f"Install them yourself: {sys.executable} -m pip install -r {_REQUIREMENTS}")
+            sys.exit(1)
+        return
+
+    marker = os.path.join(sys.prefix, _REQ_MARKER_NAME)
+    current_hash = _requirements_hash()
+    try:
+        with open(marker, "r", encoding="utf-8") as fh:
+            stored_hash = fh.read().strip()
+    except OSError:
+        stored_hash = None
+
+    if missing or stored_hash != current_hash:
+        if missing:
+            _bootstrap_msg(f"Missing packages: {', '.join(missing)}")
+        elif stored_hash:
+            _bootstrap_msg("requirements.txt changed since last install")
+        _install_requirements(sys.executable)
+        still_missing = _missing_distributions()
+        if still_missing:
+            _bootstrap_msg(f"Still missing after install: {', '.join(still_missing)}")
+            sys.exit(1)
+        try:
+            with open(marker, "w", encoding="utf-8") as fh:
+                fh.write(current_hash + "\n")
+        except OSError as exc:
+            _bootstrap_msg(f"Could not write requirements marker ({exc}); will re-verify next run")
+
+
+if __name__ == "__main__":
+    if sys.version_info < (3, 9):
+        sys.stderr.write("Sidikjari requires Python 3.9 or newer\n")
+        sys.exit(1)
+    _ensure_environment()
+
 import argparse
 import concurrent.futures
-import requests
-import time
-from urllib.parse import urlparse, urljoin
-from bs4 import BeautifulSoup
-import magic
+import csv
+import hashlib
+import html
+import ipaddress
+import json
 import logging
+import re
+import shutil
+import socket
+import ssl
+import tempfile
+import threading
+import time
+import xml.etree.ElementTree as ET
+import zipfile
+from collections import defaultdict
+from datetime import datetime, timezone
+from urllib.parse import urlparse, urljoin, urldefrag, unquote, quote
+
+import requests
+import urllib3
+from bs4 import BeautifulSoup
 from colorama import Fore, Style, init
 from rich.console import Console
-from rich.table import Table
-from pathlib import Path
-import re
-import ipaddress
-from collections import defaultdict
-import urllib3
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-import json
-import subprocess
-import shutil
-from ipwhois import IPWhois
-from datetime import datetime
 
 # Metadata extraction libraries
-import PyPDF2
+from pypdf import PdfReader
 from PIL import Image
 from PIL.ExifTags import TAGS
 import docx
 import openpyxl
-import xml.etree.ElementTree as ET
-import zipfile
-import csv
 
 # Network tools
+import dns.exception
 import dns.resolver
-import socket
 import whois
+from ipwhois import IPWhois
 
-# Initialize colorama
 init()
-
-# Set up logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler("Sidikjari.log"),
-        logging.StreamHandler()
-    ]
-)
 
 logger = logging.getLogger("Sidikjari")
 console = Console()
 
-def dns_resolve(domain, record_type):
-    """Resolve DNS records with backward compatibility for older dnspython versions"""
+VERSION_FILE = os.path.join(_SCRIPT_DIR, "version.txt")
+ASSETS_DIR = os.path.join(_SCRIPT_DIR, "assets")
+
+DEFAULT_MAX_FILE_MB = 100
+MAX_PAGE_BYTES = 10 * 1024 * 1024
+MAX_PDF_TEXT_PAGES = 300
+MAX_ZIP_MEMBER_BYTES = 50 * 1024 * 1024
+EXIFTOOL_BATCH_SIZE = 100
+
+
+def get_version():
     try:
-        # Try dnspython 2.x method first
-        return dns.resolver.resolve(domain, record_type)
-    except AttributeError:
-        # Fall back to dnspython 1.x method
-        return dns.resolver.query(domain, record_type)
+        with open(VERSION_FILE, "r", encoding="utf-8") as fh:
+            return fh.read().strip() or "unknown"
+    except OSError:
+        return "unknown"
+
+
+def setup_logging(output_dir, verbose=False):
+    """Configure root logging to the console and <output_dir>/Sidikjari.log."""
+    root = logging.getLogger()
+    for handler in root.handlers[:]:
+        root.removeHandler(handler)
+        handler.close()
+    formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+    file_handler = logging.FileHandler(os.path.join(output_dir, "Sidikjari.log"), encoding="utf-8")
+    file_handler.setFormatter(formatter)
+    stream_handler = logging.StreamHandler()
+    stream_handler.setFormatter(formatter)
+    root.addHandler(file_handler)
+    root.addHandler(stream_handler)
+    root.setLevel(logging.DEBUG if verbose else logging.INFO)
+    for noisy in ("urllib3", "ipwhois", "whois", "PIL", "charset_normalizer"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+    logging.getLogger("pypdf").setLevel(logging.ERROR)  # malformed-PDF chatter
+
+
+# -----------------------------------------------------------------------------
+# Output-safety helpers. Everything written into the HTML report goes through
+# one of these: values come from documents, web pages and WHOIS records that
+# the target controls.
+# -----------------------------------------------------------------------------
+
+def esc(value):
+    """HTML-escape a value for element content or a quoted attribute."""
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", errors="replace")
+    return html.escape(str(value), quote=True)
+
+
+def safe_href(url):
+    """Escape a link target, allowing only http(s) and scheme-less relative URLs."""
+    if url is None:
+        return "#"
+    url = str(url).strip()
+    try:
+        scheme = urlparse(url).scheme.lower()
+    except ValueError:
+        return "#"
+    if scheme and scheme not in ("http", "https"):
+        return "#"
+    return esc(url)
+
+
+def rel_url(path, start):
+    """Relative, URL-quoted, forward-slash path from the report directory to a file."""
+    rel = os.path.relpath(path, start).replace(os.sep, "/")
+    return esc(quote(rel))
+
+
+def json_for_script(obj):
+    """JSON that is safe to embed inside an inline <script> element."""
+    data = json.dumps(obj, default=str, ensure_ascii=False)
+    return (data.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+                .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029"))
+
+
+def read_asset(*parts):
+    """Read a bundled asset as text; returns '' if missing."""
+    path = os.path.join(ASSETS_DIR, *parts)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return fh.read()
+    except OSError:
+        logger.warning(f"Report asset missing: {path}")
+        return ""
+
+
+def asset_data_uri(*parts, mime="image/png"):
+    import base64
+    path = os.path.join(ASSETS_DIR, *parts)
+    try:
+        with open(path, "rb") as fh:
+            return f"data:{mime};base64," + base64.b64encode(fh.read()).decode("ascii")
+    except OSError:
+        return ""
+
+
+def sanitize_filename(name, max_len=100):
+    name = re.sub(r'[^\w.\-]+', '_', name, flags=re.UNICODE).strip('._') or "file"
+    if len(name) > max_len:
+        stem, ext = os.path.splitext(name)
+        name = stem[:max_len - len(ext)] + ext
+    return name
+
+
+# -----------------------------------------------------------------------------
+# Networking helpers
+# -----------------------------------------------------------------------------
+
+class RateLimiter:
+    """Enforces a minimum interval between requests across all worker threads."""
+
+    def __init__(self, min_interval):
+        self.min_interval = max(0.0, float(min_interval or 0.0))
+        self._lock = threading.Lock()
+        self._next_slot = 0.0
+
+    def wait(self):
+        if self.min_interval <= 0:
+            return
+        with self._lock:
+            now = time.monotonic()
+            slot = max(now, self._next_slot)
+            self._next_slot = slot + self.min_interval
+        delay = slot - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+
+
+_RESOLVER = None
+_RESOLVER_LOCK = threading.Lock()
+
+
+def dns_resolve(domain, record_type, lifetime=3.0):
+    """Resolve a DNS record with a bounded timeout."""
+    global _RESOLVER
+    with _RESOLVER_LOCK:
+        if _RESOLVER is None:
+            _RESOLVER = dns.resolver.Resolver()
+            _RESOLVER.timeout = lifetime
+            _RESOLVER.lifetime = lifetime
+    return _RESOLVER.resolve(domain, record_type, lifetime=lifetime)
+
+
+# -----------------------------------------------------------------------------
+# Domain plausibility filtering for free-text extraction
+# -----------------------------------------------------------------------------
+
+# Multi-letter TLDs accepted from free text. Two-letter ccTLDs are accepted
+# unless they collide with common file extensions (below). Domains found in
+# URLs or email addresses bypass this list.
+_KNOWN_TLDS = {
+    'com', 'net', 'org', 'edu', 'gov', 'mil', 'int', 'info', 'biz', 'name', 'pro', 'aero', 'coop',
+    'museum', 'mobi', 'asia', 'jobs', 'tel', 'travel', 'app', 'dev', 'cloud', 'tech', 'online',
+    'site', 'xyz', 'top', 'club', 'shop', 'store', 'blog', 'news', 'live', 'life', 'world',
+    'today', 'company', 'global', 'group', 'email', 'network', 'systems', 'solutions', 'services',
+    'agency', 'digital', 'media', 'studio', 'design', 'software', 'host', 'website', 'space',
+    'link', 'zone', 'center', 'consulting', 'partners', 'finance', 'financial', 'bank',
+    'insurance', 'capital', 'health', 'care', 'law', 'legal', 'energy', 'security', 'ventures',
+    'academy', 'school', 'university', 'college', 'industries', 'international', 'solar',
+    'works', 'technology', 'support', 'gmbh', 'ltd', 'llc', 'inc', 'army', 'navy', 'arpa',
+    # Internal / pseudo TLDs - high-value findings in document metadata
+    'local', 'corp', 'internal', 'intranet', 'lan', 'home', 'localdomain', 'priv', 'private',
+    'domain', 'ad', 'test', 'example', 'int', 'office', 'site', 'loc', 'dmz', 'prod', 'stage',
+}
+
+_FILE_EXT_LIKE_TLDS = {
+    'py', 'md', 'sh', 'pl', 'rs', 'so', 'ps', 'cs', 'ts', 'go', 'rb', 'db', 'gz', 'xz', 'bz',
+    'vb', 'fs', 'ml', 'hs', 'pm', 'mk', 'js', 'tf', 'sc', 'mo', 'po', 'ui', 'cf', 'gs',
+}
+
+_DOMAIN_RE = re.compile(
+    r'(?<![\w@.\-])((?:[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24})(?![\w\-])'
+)
+_EMAIL_RE = re.compile(r'[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,24}')
+_URL_RE = re.compile(r'https?://[^\s<>"\'()\[\]{}]+', re.IGNORECASE)
+# Directory components may contain spaces; the final component stops at whitespace
+_WIN_PATH_RE = re.compile(r'(?<![A-Za-z])[A-Za-z]:\\(?:[^\\/:*?"<>|\r\n]+\\)*[^\\/:*?"<>|\r\n\s]*')
+_UNC_PATH_RE = re.compile(r'\\\\[A-Za-z0-9._$\-]+(?:\\[^\\/:*?"<>|\r\n]+)*\\[^\\/:*?"<>|\r\n\s]+')
+_UNIX_HOME_RE = re.compile(r'(?:/home|/Users)/([A-Za-z0-9._\-]{2,32})/')
+_IPV4_RE = re.compile(r'\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b')
+
+
+def plausible_domain(candidate, strong=False):
+    """Return a normalized domain if candidate looks like a real hostname, else None."""
+    if not candidate:
+        return None
+    domain = candidate.strip().strip('.').lower()
+    if not domain or len(domain) > 253 or '.' not in domain:
+        return None
+    labels = domain.split('.')
+    if any(not label or len(label) > 63 for label in labels):
+        return None
+    tld = labels[-1]
+    if not tld.isalpha():
+        return None
+    if strong:
+        return domain
+    original_tld = candidate.strip().strip('.').split('.')[-1]
+    # "word.The" / "end.In" - sentence boundaries with the space lost in extraction
+    if original_tld[:1].isupper() and original_tld[1:].islower():
+        return None
+    if tld in _FILE_EXT_LIKE_TLDS:
+        return None
+    if len(tld) == 2 or tld in _KNOWN_TLDS:
+        return domain
+    return None
+
+
+def parse_gps_coordinate(value, ref=None):
+    """Parse exiftool GPS output (decimal, 'N.NNN W', or DMS) to a signed float."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+        text = ""
+    else:
+        text = str(value).strip()
+        nums = re.findall(r'[-+]?\d+(?:\.\d+)?', text)
+        if not nums:
+            return None
+        if 'deg' in text or len(nums) >= 2:
+            parts = [float(n) for n in nums[:3]] + [0.0] * (3 - len(nums[:3]))
+            sign = -1 if parts[0] < 0 else 1
+            number = sign * (abs(parts[0]) + parts[1] / 60.0 + parts[2] / 3600.0)
+        else:
+            number = float(nums[0])
+    hemisphere = (text[-1:] if text and text[-1:].upper() in "NSEW" else "") or (str(ref or "")[:1])
+    if hemisphere.upper() in ("S", "W") and number > 0:
+        number = -number
+    return number
+
 
 class Sidikjari:
-    def __init__(self, target_url=None, output_dir="output", depth=2, threads=10, time_delay=0.0, user_agent="default"):
-        # Add https:// scheme if not present and target_url is provided
+    # Extensions never worth requesting while crawling (not HTML, not analyzed)
+    SKIP_CRAWL_EXTENSIONS = {
+        'zip', 'rar', '7z', 'gz', 'tgz', 'bz2', 'xz', 'tar', 'iso', 'img', 'dmg', 'exe', 'msi',
+        'bin', 'apk', 'deb', 'rpm', 'mp3', 'mp4', 'm4a', 'm4v', 'avi', 'mov', 'mkv', 'wmv',
+        'flv', 'webm', 'wav', 'ogg', 'flac', 'woff', 'woff2', 'ttf', 'otf', 'eot', 'css', 'js',
+        'svg', 'ico', 'webp', 'bmp', 'tif', 'tiff', 'doc', 'xls', 'ppt', 'json', 'xml', 'rss',
+        'txt', 'map',
+    }
+
+    USER_AGENTS = {
+        "default": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "chrome": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "firefox": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0",
+        "safari": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15",
+        "edge": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
+        "mobile": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
+    }
+
+    def __init__(self, target_url=None, output_dir="output", depth=2, threads=10, time_delay=0.0,
+                 user_agent="default", verify_tls=False, max_file_mb=DEFAULT_MAX_FILE_MB,
+                 timeout=15):
         if target_url and not target_url.startswith(('http://', 'https://')):
             target_url = f'https://{target_url}'
-    
+
         self.document_metadata = {}  # Stores detailed metadata per document
         self.document_content = {}   # Stores sample content from each document
-      
+
         self.target_url = target_url
+        self.input_dir = getattr(self, "input_dir", None)
         self.output_dir = output_dir
-        self.depth = depth
-        self.threads = threads
-        self.time_delay = time_delay  # Delay between requests in seconds
-        self.user_agent = self._get_user_agent(user_agent)  # User agent string
+        self.depth = max(0, int(depth))
+        self.threads = max(1, int(threads))
+        self.time_delay = max(0.0, float(time_delay))
+        self.user_agent = self._get_user_agent(user_agent)
+        self.verify_tls = bool(verify_tls)
+        self.max_file_bytes = int(max_file_mb * 1024 * 1024)
+        self.timeout = timeout
+        self.use_filesystem_dates = False  # only meaningful for local files
+
         self.visited_urls = set()
         self.document_urls = set()
         self.file_paths = set()
-        
+        self.source_urls = {}         # local file path -> URL it was downloaded from
+        self.server_last_modified = {}  # local file path -> Last-Modified header
+        self.form_data = []
+        self._pending_form_pages = {}  # url -> list of sensitive form descriptors
+
         # Metadata storage
         self.users = set()
         self.emails = set()
         self.software = set()
-        self.hosts = set()
         self.internal_domains = set()
         self.ip_addresses = set()
         self.ip_info = {}  # Store detailed IP information
         self.paths = set()
-        
-        # Initialize exiftool path
+        self.domain_data = {}
+
+        self._lock = threading.RLock()
+        self._thread_local = threading.local()
+        self._rate_limiter = RateLimiter(self.time_delay)
+        self._allowed_hosts = set()
+        self.map_tiles = True
+
+        if not self.verify_tls:
+            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
         self.exiftool_path = shutil.which('exiftool') or "exiftool"
-        
-        # File extensions to look for - keep only these specific types
+
+        # File extensions to analyze
         self.interesting_extensions = {
             'pdf': self.extract_pdf_metadata,
             'docx': self.extract_docx_metadata,
@@ -137,224 +551,243 @@ class Sidikjari:
             'gif': self.extract_image_metadata,
             'csv': self.extract_csv_metadata
         }
-        
-        # Create output directory
+
         os.makedirs(self.output_dir, exist_ok=True)
 
     def _get_user_agent(self, user_agent_type):
         """Select a user agent based on the specified type"""
-        user_agents = {
-            "default": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/96.0.4664.110 Safari/537.36",
-            "firefox": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:95.0) Gecko/20100101 Firefox/95.0",
-            "safari": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.1 Safari/605.1.15",
-            "edge": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/96.0.4664.110 Safari/537.36 Edg/96.0.1054.62",
-            "mobile": "Mozilla/5.0 (iPhone; CPU iPhone OS 15_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.1 Mobile/15E148 Safari/604.1"
-        }
-        
         if user_agent_type == "random":
             import random
-            return random.choice(list(user_agents.values()))
-        
-        return user_agents.get(user_agent_type, user_agents["default"])
+            return random.choice(list(self.USER_AGENTS.values()))
+        return self.USER_AGENTS.get(user_agent_type, self.USER_AGENTS["default"])
+
+    # ------------------------------------------------------------------
+    # HTTP
+    # ------------------------------------------------------------------
+
+    def _session(self):
+        session = getattr(self._thread_local, "session", None)
+        if session is None:
+            session = requests.Session()
+            session.headers['User-Agent'] = self.user_agent
+            session.verify = self.verify_tls
+            adapter = requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=4, max_retries=1)
+            session.mount('http://', adapter)
+            session.mount('https://', adapter)
+            self._thread_local.session = session
+        return session
+
+    def _http_get(self, url, timeout=None):
+        self._rate_limiter.wait()
+        # verify is passed per request: a session-level verify=False is silently overridden
+        # by REQUESTS_CA_BUNDLE / CURL_CA_BUNDLE when those are set in the environment.
+        return self._session().get(url, timeout=timeout or self.timeout, stream=True,
+                                   allow_redirects=True, verify=self.verify_tls)
+
+    @staticmethod
+    def _read_capped(response, limit):
+        """Read a streamed body up to limit bytes; None if it is larger."""
+        length = response.headers.get('Content-Length')
+        if length and length.isdigit() and int(length) > limit:
+            return None
+        chunks, total = [], 0
+        for chunk in response.iter_content(65536):
+            total += len(chunk)
+            if total > limit:
+                return None
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    # ------------------------------------------------------------------
+    # Crawling
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _normalize_url(url, base=None):
+        """Absolute, fragment-free, lower-cased scheme/host URL, or None if not http(s)."""
+        try:
+            if base:
+                url = urljoin(base, url.strip())
+            url, _ = urldefrag(url.strip())
+            parts = urlparse(url)
+            if parts.scheme.lower() not in ('http', 'https') or not parts.hostname:
+                return None
+            host = parts.hostname.lower()
+            if ':' in host:
+                host = f'[{host}]'
+            port = parts.port
+            scheme = parts.scheme.lower()
+            if port and not ((scheme == 'http' and port == 80) or (scheme == 'https' and port == 443)):
+                host = f'{host}:{port}'
+            return parts._replace(scheme=scheme, netloc=host, path=parts.path or '/', params='').geturl()
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _site_key(url):
+        host = (urlparse(url).hostname or '').lower()
+        return host[4:] if host.startswith('www.') else host
+
+    def _same_site(self, url):
+        return self._site_key(url) in self._allowed_hosts
+
+    @staticmethod
+    def _url_extension(url):
+        return os.path.splitext(urlparse(url).path)[1].lower().lstrip('.')
 
     def crawl_website(self):
-        """Crawls the target website to find documents"""
-        # Ensure target URL has a scheme
-        url = self.target_url
-        if url and not url.startswith(('http://', 'https://')):
-            url = f'https://{url}'
-            self.target_url = url  # Update the target_url with the scheme
-            
-        logger.info(f"{Fore.GREEN}Starting crawl of {self.target_url}{Style.RESET_ALL}")
-        
-        self._crawl_url(self.target_url, 0)
-        
-        logger.info(f"{Fore.GREEN}Crawling complete. Found {len(self.document_urls)} documents{Style.RESET_ALL}")
-        
-    def _crawl_url(self, url, current_depth):
-        """Recursively crawl URLs up to the specified depth, and capture forms"""
-        # Ensure URL has a scheme (add https:// if not present)
-        if not url.startswith(('http://', 'https://')):
-            url = f'https://{url}'
-
-        if url in self.visited_urls or current_depth > self.depth:
+        """Crawls the target website breadth-first to find documents and forms."""
+        seed = self._normalize_url(self.target_url)
+        if not seed:
+            logger.error(f"Invalid target URL: {self.target_url}")
             return
+        self.target_url = seed
+        self._allowed_hosts = {self._site_key(seed)}
 
-        self.visited_urls.add(url)
+        logger.info(f"{Fore.GREEN}Starting crawl of {self.target_url} (depth {self.depth}, {self.threads} threads){Style.RESET_ALL}")
 
+        frontier = [seed]
+        current_depth = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self.threads) as executor:
+            while frontier and current_depth <= self.depth:
+                with self._lock:
+                    batch = [url for url in frontier if url not in self.visited_urls]
+                    self.visited_urls.update(batch)
+                if not batch:
+                    break
+                logger.info(f"Crawling depth {current_depth}: {len(batch)} page(s)")
+                next_frontier = set()
+                futures = {executor.submit(self._fetch_page, url, current_depth == 0): url for url in batch}
+                for future in concurrent.futures.as_completed(futures):
+                    url = futures[future]
+                    try:
+                        next_frontier.update(future.result())
+                    except Exception as e:
+                        logger.error(f"Error crawling {url}: {e}")
+                with self._lock:
+                    frontier = sorted(u for u in next_frontier if u not in self.visited_urls)
+                current_depth += 1
+
+        logger.info(f"{Fore.GREEN}Crawling complete. Visited {len(self.visited_urls)} page(s), found {len(self.document_urls)} document(s){Style.RESET_ALL}")
+
+        self._capture_form_screenshots_all()
+
+    def _fetch_page(self, url, is_seed=False):
+        """Fetch one page; record documents and forms; return same-site page links."""
         try:
-            # Implement time delay between requests if specified
-            if self.time_delay > 0:
-                time.sleep(self.time_delay)
+            response = self._http_get(url)
+        except requests.RequestException as e:
+            logger.warning(f"Request failed for {url}: {e}")
+            return []
 
-            # Set custom headers with the selected user agent
-            headers = {
-                'User-Agent': self.user_agent
-            }
+        with response:
+            final_url = self._normalize_url(response.url) or url
+            if final_url != url:
+                with self._lock:
+                    self.visited_urls.add(final_url)
+                if is_seed:
+                    # Follow the seed's redirect target (e.g. apex -> www, http -> https, new host)
+                    self._allowed_hosts.add(self._site_key(final_url))
+                    self.target_url = final_url
+            if response.status_code != 200:
+                logger.debug(f"{url} returned HTTP {response.status_code}")
+                return []
+            content_type = response.headers.get('Content-Type', '').lower()
+            if 'html' not in content_type:
+                return []
+            body = self._read_capped(response, MAX_PAGE_BYTES)
+        if body is None:
+            logger.warning(f"Skipping {url}: page exceeds {MAX_PAGE_BYTES // (1024 * 1024)} MB")
+            return []
 
-            # Disable SSL certificate verification
-            response = requests.get(url, timeout=10, verify=False, headers=headers)
-            if response.status_code == 200:
-                content_type = response.headers.get('Content-Type', '')
+        charset = None
+        match = re.search(r'charset=([\w\-]+)', content_type)
+        if match:
+            charset = match.group(1)
+        soup = BeautifulSoup(body, 'html.parser', from_encoding=charset)
 
-                # Check if this is a document we're interested in - STRICTLY filter by extension
-                file_extension = os.path.splitext(urlparse(url).path)[1].lower().replace('.', '')
-                if file_extension in self.interesting_extensions:
-                    self.document_urls.add(url)
-                    logger.info(f"Found document to analyze: {url} ({file_extension})")
+        base_url = final_url
+        base_tag = soup.find('base', href=True)
+        if base_tag:
+            base_url = self._normalize_url(base_tag['href'], final_url) or final_url
 
-                # If HTML, parse links and continue crawling
-                if 'text/html' in content_type:
-                    soup = BeautifulSoup(response.text, 'html.parser')
+        forms = soup.find_all('form')
+        if forms:
+            sensitive = self._identify_sensitive_forms(final_url, forms)
+            if sensitive:
+                with self._lock:
+                    self._pending_form_pages.setdefault(final_url, sensitive)
 
-                    # Check for forms on the page
-                    forms = soup.find_all('form')
-                    if forms:
-                        logger.info(f"Found {len(forms)} form(s) on {url}")
-                        self._capture_form_screenshots(url, forms)
+        candidates = []
+        for tag_name, attr in (('a', 'href'), ('area', 'href'), ('iframe', 'src'), ('frame', 'src'),
+                               ('img', 'src'), ('link', 'href')):
+            for tag in soup.find_all(tag_name, **{attr: True}):
+                candidates.append((tag_name, tag[attr]))
 
-                    # Check for images on the page
-                    for img in soup.find_all('img', src=True):
-                        img_url = img['src']
+        page_links = []
+        for tag_name, raw in candidates:
+            link = self._normalize_url(raw, base_url)
+            if not link or not self._same_site(link):
+                continue
+            ext = self._url_extension(link)
+            if ext in self.interesting_extensions:
+                with self._lock:
+                    is_new = link not in self.document_urls
+                    self.document_urls.add(link)
+                if is_new:
+                    logger.info(f"Found document to analyze: {link} ({ext})")
+            elif tag_name in ('a', 'area', 'iframe', 'frame') and ext not in self.SKIP_CRAWL_EXTENSIONS:
+                page_links.append(link)
+        return page_links
 
-                        # Handle relative URLs
-                        if not bool(urlparse(img_url).netloc):
-                            img_url = urljoin(url, img_url)
+    # ------------------------------------------------------------------
+    # Forms
+    # ------------------------------------------------------------------
 
-                        # Check if this is an image we're interested in
-                        img_extension = os.path.splitext(urlparse(img_url).path)[1].lower().replace('.', '')
-                        if img_extension in self.interesting_extensions:
-                            # Only add images from the same domain
-                            if urlparse(self.target_url).netloc == urlparse(img_url).netloc:
-                                self.document_urls.add(img_url)
-                                logger.info(f"Found image to analyze: {img_url} ({img_extension})")
+    @staticmethod
+    def _page_name(url):
+        parsed = urlparse(url)
+        page_name = parsed.path.strip('/') or "homepage"
+        page_name = re.sub(r'[^\w\-]', '_', page_name)
+        page_name = re.sub(r'_+', '_', page_name)[:50]
+        return f"{page_name}_{hashlib.sha1(url.encode('utf-8')).hexdigest()[:6]}"
 
-                    # Check for linked documents and images in href attributes
-                    for link in soup.find_all('a', href=True):
-                        next_url = link['href']
+    def _identify_sensitive_forms(self, url, forms):
+        """Return descriptors for the non-search, sensitive forms on a page."""
+        page_name = self._page_name(url)
+        sensitive_forms = []
+        for i, form_element in enumerate(forms):
+            if self._is_search_form(form_element):
+                logger.debug(f"Skipping search form on {url}")
+                continue
+            if self._is_sensitive_form(form_element):
+                form_attrs = self._extract_form_attributes(form_element)
+                sensitive_forms.append({
+                    'url': url,
+                    'form_index': i + 1,
+                    'form_id': f"{page_name}_{i + 1}",
+                    'title': self._create_form_title(form_element, form_attrs, i),
+                    'attributes': form_attrs,
+                    'page_name': page_name
+                })
+        if sensitive_forms:
+            logger.info(f"Found {len(sensitive_forms)} sensitive form(s) on {url}")
+        return sensitive_forms
 
-                        # Handle relative URLs
-                        if not bool(urlparse(next_url).netloc):
-                            next_url = urljoin(url, next_url)
+    def _capture_form_screenshots_all(self):
+        """Screenshot every page that had sensitive forms (runs after the crawl, sequentially)."""
+        if not self._pending_form_pages:
+            return
+        form_screenshots_dir = os.path.join(self.output_dir, "form_screenshots")
+        os.makedirs(form_screenshots_dir, exist_ok=True)
+        logger.info(f"Capturing screenshots of {len(self._pending_form_pages)} page(s) with sensitive forms")
+        for url, forms in sorted(self._pending_form_pages.items()):
+            screenshot_path = os.path.join(form_screenshots_dir, f"{forms[0]['page_name']}_full.png")
+            captured = self._screenshot(url, screenshot_path, full_page=True)
+            for form in forms:
+                form['screenshot_path'] = captured
+                self.form_data.append(form)
 
-                        # Ensure target_url has a scheme for comparison
-                        target_domain = self.target_url
-                        if not target_domain.startswith(('http://', 'https://')):
-                            target_domain = f'https://{target_domain}'
-
-                        # Only follow links to the same domain
-                        if urlparse(target_domain).netloc == urlparse(next_url).netloc:
-                            self._crawl_url(next_url, current_depth + 1)
-
-        except Exception as e:
-            logger.error(f"Error crawling {url}: {str(e)}")
-    
-    def _capture_form_screenshots(self, url, forms):
-        """Capture screenshots of sensitive forms found on a page using headless Chrome"""
-        try:
-            # Create a directory for form screenshots if it doesn't exist
-            form_screenshots_dir = os.path.join(self.output_dir, "form_screenshots")
-            os.makedirs(form_screenshots_dir, exist_ok=True)
-
-            # Store form information
-            if not hasattr(self, 'form_data'):
-                self.form_data = []
-
-            # Extract page name from URL for naming screenshots
-            parsed_url = urlparse(url)
-            page_name = parsed_url.path.strip('/')
-            if not page_name:
-                page_name = "homepage"
-            else:
-                page_name = re.sub(r'[^\w\-_]', '_', page_name)
-                page_name = re.sub(r'_+', '_', page_name)
-                page_name = page_name[:50]
-
-            # Identify sensitive forms
-            sensitive_forms = []
-            for i, form_element in enumerate(forms):
-                if self._is_search_form(form_element):
-                    logger.info(f"Skipping search form on {url}")
-                    continue
-
-                if self._is_sensitive_form(form_element):
-                    form_id = f"{page_name}_{i+1}"
-                    form_attrs = self._extract_form_attributes(form_element)
-                    form_title = self._create_form_title(form_element, form_attrs, i)
-
-                    sensitive_forms.append({
-                        'url': url,
-                        'form_index': i+1,
-                        'form_id': form_id,
-                        'title': form_title,
-                        'attributes': form_attrs,
-                        'page_name': page_name
-                    })
-
-            logger.info(f"Found {len(sensitive_forms)} sensitive forms on {url}")
-
-            if not sensitive_forms:
-                return
-
-            # Take screenshot using headless Chrome
-            full_page_screenshot_path = os.path.join(form_screenshots_dir, f"{page_name}_full.png")
-
-            try:
-                from selenium import webdriver
-                from selenium.webdriver.chrome.options import Options
-                from selenium.webdriver.chrome.service import Service
-                from selenium.common.exceptions import WebDriverException
-
-                try:
-                    from webdriver_manager.chrome import ChromeDriverManager
-                    service = Service(ChromeDriverManager().install())
-                except ImportError:
-                    service = Service()
-
-                chrome_options = Options()
-                chrome_options.add_argument("--headless=new")
-                chrome_options.add_argument("--no-sandbox")
-                chrome_options.add_argument("--disable-dev-shm-usage")
-                chrome_options.add_argument("--disable-gpu")
-                chrome_options.add_argument("--window-size=1366,1536")
-                chrome_options.add_argument("--ignore-certificate-errors")
-                chrome_options.add_argument(f"--user-agent={self.user_agent}")
-
-                driver = webdriver.Chrome(service=service, options=chrome_options)
-                driver.set_page_load_timeout(30)
-
-                try:
-                    driver.get(url)
-                    time.sleep(3)
-
-                    # Get full page height and resize
-                    total_height = driver.execute_script("return document.body.scrollHeight")
-                    driver.set_window_size(1366, min(total_height + 100, 4000))
-                    time.sleep(1)
-
-                    driver.save_screenshot(full_page_screenshot_path)
-
-                    if os.path.exists(full_page_screenshot_path) and os.path.getsize(full_page_screenshot_path) > 0:
-                        logger.info(f"Form screenshot saved to {full_page_screenshot_path}")
-                        for form in sensitive_forms:
-                            form['screenshot_path'] = full_page_screenshot_path
-                            self.form_data.append(form)
-                    else:
-                        logger.warning(f"Failed to capture form screenshot for {url}")
-
-                finally:
-                    driver.quit()
-
-            except ImportError:
-                logger.warning("Selenium not installed - form screenshots disabled")
-            except WebDriverException as e:
-                logger.error(f"WebDriver error capturing forms: {str(e)}")
-
-        except Exception as e:
-            logger.error(f"Error in form screenshot capture: {str(e)}")
-            import traceback
-            logger.error(traceback.format_exc())
-    
     def _is_search_form(self, form_element):
         """Determine if a form is a search form"""
         # Check role attribute
@@ -458,85 +891,90 @@ class Sidikjari:
 
     def _generate_form_screenshots_section(self, f):
         """Generate a section showing all form screenshots found while crawling"""
-        if not hasattr(self, 'form_data') or not self.form_data:
+        if not self.form_data:
             return
-        
-        # Create form screenshots section
+
         f.write("<div class='section'>")
         f.write("<h2>WEBSITE FORMS</h2>")
-        
-        # Add description
         f.write("<p>The following forms were discovered while crawling the website:</p>")
-        
-        # Determine how to display forms based on count
-        form_count = len(self.form_data)
-        
-        if form_count <= 3:
-            # For few forms, display them full-size
+
+        if len(self.form_data) <= 3:
             for form in self.form_data:
                 self._generate_single_form_display(f, form)
         else:
-            # For many forms, use a thumbnail gallery
             f.write("<div class='gallery' style='display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 20px;'>")
-            
             for form in self.form_data:
                 self._generate_form_thumbnail(f, form)
-            
             f.write("</div>")
-            
-            # Add lightbox/modal viewer script
             self._add_lightbox_script(f)
-        
-        f.write("</div>")  # End of section
-    
+
+        f.write("</div>")
+
+    def _form_screenshot_src(self, form):
+        path = form.get('screenshot_path')
+        if path and os.path.exists(path):
+            return rel_url(path, self.output_dir)
+        return None
+
     def _generate_single_form_display(self, f, form):
         """Generate HTML for displaying a single form in full size"""
-        # Get the relative path for HTML embedding
-        rel_path = os.path.relpath(form['screenshot_path'], self.output_dir)
-        
-        f.write(f"<div class='form-container' style='margin-bottom: 30px;'>")
-        f.write(f"<h3>{form['title']}</h3>")
-        f.write(f"<p>Found on page: <a href='{form['url']}' target='_blank'>{form['url']}</a></p>")
-        
-        # Display form attributes if available
+        f.write("<div class='form-container' style='margin-bottom: 30px;'>")
+        f.write(f"<h3>{esc(form['title'])}</h3>")
+        f.write(f"<p>Found on page: <a href='{safe_href(form['url'])}' target='_blank' rel='noopener noreferrer'>{esc(form['url'])}</a></p>")
+
         if form['attributes']:
-            f.write("<p><strong>Form attributes:</strong></p>")
-            f.write("<ul>")
+            f.write("<p><strong>Form attributes:</strong></p><ul>")
             for attr, value in form['attributes'].items():
-                f.write(f"<li>{attr}: {value}</li>")
+                if isinstance(value, list):
+                    value = " ".join(map(str, value))
+                f.write(f"<li>{esc(attr)}: {esc(value)}</li>")
             f.write("</ul>")
-        
-        # Display the screenshot with link to the form
-        f.write(f"""
+
+        src = self._form_screenshot_src(form)
+        if src:
+            f.write(f"""
         <div style="text-align: center; margin: 20px 0;">
-            <a href="{form['url']}" target="_blank">
-                <img src="{rel_path}" alt="{form['title']}" style="max-width: 100%; border: 1px solid #ddd; border-radius: 5px; box-shadow: 0 2px 5px rgba(0,0,0,0.1);" />
+            <a href="{src}" target="_blank" rel="noopener noreferrer">
+                <img src="{src}" alt="{esc(form['title'])}" style="max-width: 100%; border: 1px solid #ddd; border-radius: 5px; box-shadow: 0 2px 5px rgba(0,0,0,0.1);" />
             </a>
         </div>
         """)
-        
+        else:
+            f.write("<p><em>Screenshot not available.</em></p>")
         f.write("</div>")
-    
+
     def _generate_form_thumbnail(self, f, form):
         """Generate HTML for displaying a form as a thumbnail in a gallery"""
-        # Get the relative path for HTML embedding
-        rel_path = os.path.relpath(form['screenshot_path'], self.output_dir)
-        
+        src = self._form_screenshot_src(form)
+        image_html = (f'<img src="{src}" alt="{esc(form["title"])}" style="width: 100%; height: 180px; object-fit: cover; cursor: pointer;" />'
+                      if src else '<div style="height: 180px; background: #eee;"></div>')
         f.write(f"""
         <div class="gallery-item">
-            <a href="{form['url']}" target="_blank" class="form-link" data-form-id="{form['form_id']}">
+            <a href="{safe_href(form['url'])}" target="_blank" rel="noopener noreferrer" class="form-link" data-form-id="{esc(form['form_id'])}">
                 <div class="thumbnail-container" style="position: relative; overflow: hidden; border-radius: 5px; box-shadow: 0 2px 5px rgba(0,0,0,0.1);">
-                    <img src="{rel_path}" alt="{form['title']}" style="width: 100%; height: 180px; object-fit: cover; cursor: pointer;" />
+                    {image_html}
                     <div class="thumbnail-title" style="position: absolute; bottom: 0; left: 0; right: 0; background: rgba(0,0,0,0.7); color: white; padding: 8px; font-size: 14px; text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
-                        {form['title']}
+                        {esc(form['title'])}
                     </div>
                 </div>
             </a>
         </div>
         """)
-    
+
     def _add_lightbox_script(self, f):
         """Add JavaScript for a lightbox/modal viewer for the form gallery"""
+        form_data = {}
+        for form in self.form_data:
+            path = form.get('screenshot_path')
+            attributes = {k: (" ".join(map(str, v)) if isinstance(v, list) else str(v))
+                          for k, v in form['attributes'].items()}
+            form_data[form['form_id']] = {
+                'title': form['title'],
+                'url': form['url'],
+                'attributes': attributes,
+                'screenshot': os.path.relpath(path, self.output_dir).replace(os.sep, '/') if path and os.path.exists(path) else '',
+            }
+
         f.write("""
         <div id="form-modal" style="display: none; position: fixed; z-index: 1000; left: 0; top: 0; width: 100%; height: 100%; background-color: rgba(0,0,0,0.8);">
             <div class="modal-content" style="position: relative; margin: 5% auto; padding: 20px; width: 80%; max-width: 1000px; animation: modalopen 0.3s;">
@@ -549,38 +987,24 @@ class Sidikjari:
                         <img id="modal-image" style="max-width: 100%; max-height: 70vh; border: 1px solid #ddd;" />
                     </div>
                     <div style="margin-top: 15px; text-align: center;">
-                        <a id="modal-link" href="#" target="_blank" class="modal-button" style="display: inline-block; padding: 8px 16px; background-color: #3498db; color: white; text-decoration: none; border-radius: 4px;">
+                        <a id="modal-link" href="#" target="_blank" rel="noopener noreferrer" class="modal-button" style="display: inline-block; padding: 8px 16px; background-color: #3498db; color: white; text-decoration: none; border-radius: 4px;">
                             Go to Form Page
                         </a>
                     </div>
                 </div>
             </div>
         </div>
-        
+        <style>
+            @keyframes modalopen {
+                from {opacity: 0; transform: scale(0.8);}
+                to {opacity: 1; transform: scale(1);}
+            }
+        </style>
         <script>
         document.addEventListener('DOMContentLoaded', function() {
-            // Form data
-            const formData = {
-        """)
-        
-        # Add form data as JavaScript object
-        for form in self.form_data:
-            rel_path = os.path.relpath(form['screenshot_path'], self.output_dir)
-            attr_json = json.dumps(form['attributes'])
-            
-            f.write(f"""
-            "{form['form_id']}": {{
-                title: "{form['title']}",
-                url: "{form['url']}",
-                attributes: {attr_json},
-                screenshot: "{rel_path}"
-            }},
-            """)
-        
-        f.write("""
-            };
-            
-            // Get modal elements
+            const formData = """)
+        f.write(json_for_script(form_data))
+        f.write(""";
             const modal = document.getElementById('form-modal');
             const modalTitle = document.getElementById('modal-title');
             const modalUrl = document.getElementById('modal-url');
@@ -588,777 +1012,813 @@ class Sidikjari:
             const modalImage = document.getElementById('modal-image');
             const modalLink = document.getElementById('modal-link');
             const closeModal = document.querySelector('.close-modal');
-            
-            // Click handler for form links
+
+            function isHttp(url) {
+                try { return ['http:', 'https:'].includes(new URL(url, location.href).protocol); }
+                catch (e) { return false; }
+            }
+
             document.querySelectorAll('.form-link').forEach(link => {
                 link.addEventListener('click', function(e) {
                     e.preventDefault();
-                    const formId = this.getAttribute('data-form-id');
-                    const form = formData[formId];
-                    
-                    if (form) {
-                        // Populate modal
-                        modalTitle.textContent = form.title;
-                        modalUrl.textContent = 'Found on: ' + form.url;
-                        
-                        // Build attributes list
-                        let attributesHtml = '';
-                        if (Object.keys(form.attributes).length > 0) {
-                            attributesHtml = '<strong>Form attributes:</strong><ul>';
-                            for (const [key, value] of Object.entries(form.attributes)) {
-                                attributesHtml += `<li>${key}: ${value}</li>`;
-                            }
-                            attributesHtml += '</ul>';
+                    const form = formData[this.getAttribute('data-form-id')];
+                    if (!form) return;
+
+                    modalTitle.textContent = form.title;
+                    modalUrl.textContent = 'Found on: ' + form.url;
+
+                    // Build the attribute list with DOM APIs (no innerHTML on target-controlled data)
+                    modalAttributes.replaceChildren();
+                    const keys = Object.keys(form.attributes);
+                    if (keys.length > 0) {
+                        const heading = document.createElement('strong');
+                        heading.textContent = 'Form attributes:';
+                        const list = document.createElement('ul');
+                        for (const key of keys) {
+                            const item = document.createElement('li');
+                            item.textContent = key + ': ' + form.attributes[key];
+                            list.appendChild(item);
                         }
-                        modalAttributes.innerHTML = attributesHtml;
-                        
-                        // Set image and link
-                        modalImage.src = form.screenshot;
-                        modalLink.href = form.url;
-                        
-                        // Show modal
-                        modal.style.display = 'block';
-                        document.body.style.overflow = 'hidden'; // Prevent scrolling
+                        modalAttributes.append(heading, list);
                     }
+
+                    if (form.screenshot) { modalImage.src = form.screenshot; modalImage.style.display = ''; }
+                    else { modalImage.removeAttribute('src'); modalImage.style.display = 'none'; }
+                    modalLink.href = isHttp(form.url) ? form.url : '#';
+
+                    modal.style.display = 'block';
+                    document.body.style.overflow = 'hidden';
                 });
             });
-            
-            // Close modal handlers
-            closeModal.addEventListener('click', closeModalFunc);
-            window.addEventListener('click', event => {
-                if (event.target === modal) {
-                    closeModalFunc();
-                }
-            });
-            
-            // Close modal function
+
             function closeModalFunc() {
                 modal.style.display = 'none';
-                document.body.style.overflow = 'auto'; // Re-enable scrolling
+                document.body.style.overflow = 'auto';
             }
-            
-            // Close on escape key
+            closeModal.addEventListener('click', closeModalFunc);
+            window.addEventListener('click', event => { if (event.target === modal) closeModalFunc(); });
             document.addEventListener('keydown', event => {
-                if (event.key === 'Escape' && modal.style.display === 'block') {
-                    closeModalFunc();
-                }
+                if (event.key === 'Escape' && modal.style.display === 'block') closeModalFunc();
             });
         });
-        
-        // Add modal animation
-        const style = document.createElement('style');
-        style.textContent = `
-            @keyframes modalopen {
-                from {opacity: 0; transform: scale(0.8);}
-                to {opacity: 1; transform: scale(1);}
-            }
-        `;
-        document.head.appendChild(style);
         </script>
         """)
+
+    # ------------------------------------------------------------------
+    # Screenshots (headless Chrome, invoked directly - no WebDriver)
+    # ------------------------------------------------------------------
+
+    _chrome_path_cache = None
+
+    @classmethod
+    def find_chrome(cls):
+        """Locate a Chrome/Chromium binary. SIDIKJARI_CHROME overrides discovery."""
+        if cls._chrome_path_cache is not None:
+            return cls._chrome_path_cache or None
+        override = os.environ.get("SIDIKJARI_CHROME")
+        candidates = [override] if override else []
+        for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome"):
+            found = shutil.which(name)
+            if found:
+                candidates.append(found)
+        candidates += [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
+            os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
+            os.path.expandvars(r"%LocalAppData%\Google\Chrome\Application\chrome.exe"),
+        ]
+        for candidate in candidates:
+            if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                cls._chrome_path_cache = candidate
+                return candidate
+        cls._chrome_path_cache = ""
+        return None
+
+    def _screenshot(self, url, output_path, full_page=False, window=(1920, 1080), budget_ms=8000):
+        """Capture a screenshot with headless Chrome. Returns output_path or None."""
+        chrome = self.find_chrome()
+        if not chrome:
+            if not getattr(self, "_chrome_warned", False):
+                logger.warning("Chrome/Chromium not found - screenshots disabled (set SIDIKJARI_CHROME to the binary path)")
+                self._chrome_warned = True
+            return None
+        if self._normalize_url(url) is None:
+            return None
+
+        width, height = (1366, 4000) if full_page else window
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        if os.path.exists(output_path):
+            os.remove(output_path)
+
+        with tempfile.TemporaryDirectory(prefix="sidikjari-chrome-") as profile_dir:
+            cmd = [
+                chrome,
+                "--headless=new",
+                "--disable-gpu",
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--hide-scrollbars",
+                "--mute-audio",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-extensions",
+                "--disable-background-networking",
+                "--disable-sync",
+                "--metrics-recording-only",
+                "--ignore-certificate-errors",
+                f"--user-data-dir={profile_dir}",
+                f"--user-agent={self.user_agent}",
+                f"--window-size={width},{height}",
+                f"--virtual-time-budget={budget_ms}",
+                f"--screenshot={output_path}",
+                url,
+            ]
+            self._rate_limiter.wait()
+            try:
+                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                               timeout=max(60, budget_ms // 1000 + 45), check=False)
+            except subprocess.TimeoutExpired:
+                logger.warning(f"Headless Chrome timed out capturing {url}")
+                return None
+            except OSError as e:
+                logger.warning(f"Could not launch Chrome ({chrome}): {e}")
+                return None
+
+        if not (os.path.exists(output_path) and os.path.getsize(output_path) > 0):
+            logger.warning(f"Failed to capture screenshot for {url}")
+            return None
+
+        if full_page:
+            self._trim_screenshot(output_path)
+        logger.info(f"Screenshot saved to {output_path}")
+        return output_path
+
+    @staticmethod
+    def _trim_screenshot(path, padding=20):
+        """Crop the uniform background below the page content of a tall capture."""
+        try:
+            from PIL import ImageChops
+            with Image.open(path) as img:
+                rgb = img.convert("RGB")
+                background = Image.new("RGB", rgb.size, rgb.getpixel((0, rgb.height - 1)))
+                bbox = ImageChops.difference(rgb, background).getbbox()
+                if bbox and bbox[3] + padding < rgb.height:
+                    rgb.crop((0, 0, rgb.width, bbox[3] + padding)).save(path)
+        except Exception as e:
+            logger.debug(f"Could not trim screenshot {path}: {e}")
+
+    def close(self):
+        """Release per-run resources."""
+        session = getattr(self._thread_local, "session", None)
+        if session is not None:
+            session.close()
+
+    # ------------------------------------------------------------------
+    # Downloading
+    # ------------------------------------------------------------------
 
     def download_documents(self):
         """Downloads all discovered documents for metadata extraction"""
         logger.info(f"{Fore.GREEN}Downloading {len(self.document_urls)} documents{Style.RESET_ALL}")
-        
+
         documents_dir = os.path.join(self.output_dir, "documents")
         os.makedirs(documents_dir, exist_ok=True)
-        
+
         with concurrent.futures.ThreadPoolExecutor(max_workers=self.threads) as executor:
-            futures = {executor.submit(self._download_document, doc_url, documents_dir): doc_url for doc_url in self.document_urls}
-            
+            futures = {executor.submit(self._download_document, doc_url, documents_dir): doc_url
+                       for doc_url in sorted(self.document_urls)}
             for future in concurrent.futures.as_completed(futures):
                 doc_url = futures[future]
                 try:
                     file_path = future.result()
                     if file_path:
-                        self.file_paths.add(file_path)
+                        with self._lock:
+                            self.file_paths.add(file_path)
                 except Exception as e:
-                    logger.error(f"Error downloading {doc_url}: {str(e)}")
-        
+                    logger.error(f"Error downloading {doc_url}: {e}")
+
         logger.info(f"{Fore.GREEN}Downloaded {len(self.file_paths)} documents{Style.RESET_ALL}")
-    
+
+    @staticmethod
+    def _local_filename(url):
+        """Unique, filesystem-safe name: <sha1(url)[:10]>_<decoded basename>."""
+        basename = unquote(os.path.basename(urlparse(url).path)) or "document"
+        digest = hashlib.sha1(url.encode('utf-8')).hexdigest()[:10]
+        return f"{digest}_{sanitize_filename(basename)}"
+
     def _download_document(self, url, output_dir):
-        """Downloads a single document"""
+        """Downloads a single document (streamed, size-capped). Returns local path or None."""
+        file_path = os.path.join(output_dir, self._local_filename(url))
+        temp_path = file_path + ".part"
         try:
-            # Implement time delay between requests if specified
-            if self.time_delay > 0:
-                time.sleep(self.time_delay)
-                
-            # Set custom headers with the selected user agent
-            headers = {
-                'User-Agent': self.user_agent
-            }
-            
-            # Disable SSL certificate verification
-            response = requests.get(url, timeout=30, stream=True, verify=False, headers=headers)
-            if response.status_code == 200:
-                # Extract filename from URL
-                filename = os.path.basename(urlparse(url).path)
-                if not filename:
-                    filename = f"document_{hash(url)}"
-                
-                file_path = os.path.join(output_dir, filename)
-                
-                with open(file_path, 'wb') as f:
-                    for chunk in response.iter_content(chunk_size=8192):
-                        if chunk:
-                            f.write(chunk)
-                
-                logger.info(f"Downloaded {url} to {file_path}")
-                return file_path
-            else:
-                logger.warning(f"Failed to download {url}, status code: {response.status_code}")
-                return None
-        except Exception as e:
-            logger.error(f"Error downloading {url}: {str(e)}")
+            response = self._http_get(url, timeout=max(self.timeout, 30))
+        except requests.RequestException as e:
+            logger.warning(f"Failed to download {url}: {e}")
             return None
+
+        try:
+            with response:
+                if response.status_code != 200:
+                    logger.warning(f"Failed to download {url}, status code: {response.status_code}")
+                    return None
+                length = response.headers.get('Content-Length')
+                if length and length.isdigit() and int(length) > self.max_file_bytes:
+                    logger.warning(f"Skipping {url}: {int(length)} bytes exceeds --max-file-size")
+                    return None
+                written = 0
+                with open(temp_path, 'wb') as fh:
+                    for chunk in response.iter_content(chunk_size=65536):
+                        written += len(chunk)
+                        if written > self.max_file_bytes:
+                            raise ValueError("exceeds --max-file-size")
+                        fh.write(chunk)
+                last_modified = response.headers.get('Last-Modified')
+            os.replace(temp_path, file_path)
+        except (requests.RequestException, OSError, ValueError) as e:
+            logger.warning(f"Failed to download {url}: {e}")
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+            return None
+
+        with self._lock:
+            self.source_urls[file_path] = url
+            if last_modified:
+                self.server_last_modified[file_path] = last_modified
+        logger.info(f"Downloaded {url} to {file_path}")
+        return file_path
+
+    # ------------------------------------------------------------------
+    # Metadata extraction
+    # ------------------------------------------------------------------
 
     def extract_all_metadata(self):
         """Extracts metadata from all downloaded files"""
-        logger.info(f"{Fore.GREEN}Extracting metadata from {len(self.file_paths)} files{Style.RESET_ALL}")
-        
+        files = sorted(self.file_paths)
+        logger.info(f"{Fore.GREEN}Extracting metadata from {len(files)} files{Style.RESET_ALL}")
+
+        exif_results = self._run_exiftool_batch(files)
+
         with concurrent.futures.ThreadPoolExecutor(max_workers=self.threads) as executor:
-            futures = {executor.submit(self._process_file, file_path): file_path for file_path in self.file_paths}
-            
+            futures = {executor.submit(self._process_file, fp, exif_results.get(fp)): fp for fp in files}
             for future in concurrent.futures.as_completed(futures):
                 file_path = futures[future]
                 try:
                     future.result()
                 except Exception as e:
-                    logger.error(f"Error processing {file_path}: {str(e)}")
-        
+                    logger.error(f"Error processing {file_path}: {e}")
+
         self._analyze_metadata()
-        
-    def _process_file(self, file_path):
+
+    def _new_doc_record(self, file_path, extension):
+        return {
+            'filename': os.path.basename(file_path),
+            'file_path': file_path,
+            'file_size': os.path.getsize(file_path),
+            'file_type': extension,
+            'source_url': self.source_urls.get(file_path),
+            'server_last_modified': self.server_last_modified.get(file_path),
+            'creation_date': None,
+            'modification_date': None,
+            'authors': set(),
+            'software': set(),
+            'company': None,
+            'title': None,
+            'subject': None,
+            'keywords': set(),
+            'found_emails': set(),
+            'found_urls': set(),
+            'found_paths': set(),
+            'found_hostnames': set(),
+            'found_ip_addresses': set(),
+            'creation_tool': None,
+            'os_info': None,
+            'gps_data': None,
+            'device_info': None,
+            'all_metadata': {},
+            'exiftool_metadata': {}
+        }
+
+    def _doc(self, file_path):
+        """Return the record for a file, creating it if needed."""
+        with self._lock:
+            record = self.document_metadata.get(file_path)
+            if record is None:
+                ext = os.path.splitext(file_path)[1].lower().lstrip('.')
+                record = self._new_doc_record(file_path, ext)
+                self.document_metadata[file_path] = record
+            return record
+
+    @staticmethod
+    def _clean_value(value):
+        if value is None:
+            return None
+        if isinstance(value, bytes):
+            value = value.decode('utf-8', errors='replace')
+        value = str(value).strip().strip('\x00').strip()
+        return value or None
+
+    def _add_user(self, file_path, value):
+        value = self._clean_value(value)
+        if not value:
+            return
+        with self._lock:
+            self.users.add(value)
+        if file_path:
+            self._doc(file_path)['authors'].add(value)
+
+    def _add_software(self, file_path, value):
+        value = self._clean_value(value)
+        if not value:
+            return
+        with self._lock:
+            self.software.add(value)
+        if file_path:
+            self._doc(file_path)['software'].add(value)
+
+    def _process_file(self, file_path, exif_metadata=None):
         """Process a single file to extract metadata"""
-        try:
-            # Determine file type
-            extension = os.path.splitext(file_path)[1].lower().replace('.', '')
-            
-            # Create document metadata record if it doesn't exist
-            if file_path not in self.document_metadata:
-                self.document_metadata[file_path] = {
-                    'filename': os.path.basename(file_path),
-                    'file_path': file_path,
-                    'file_size': os.path.getsize(file_path),
-                    'file_type': extension,
-                    'creation_date': None,
-                    'modification_date': None,
-                    'authors': set(),
-                    'software': set(),
-                    'title': None,
-                    'subject': None,
-                    'keywords': set(),
-                    'found_emails': set(),
-                    'found_urls': set(),
-                    'found_paths': set(),
-                    'found_hostnames': set(),
-                    'found_ip_addresses': set(),
-                    'creation_tool': None,
-                    'os_info': None,
-                    'gps_data': None,
-                    'device_info': None,
-                    'all_metadata': {},  # Store ALL metadata fields here
-                    'exiftool_metadata': {}  # Store raw exiftool output here
-                }
-            
-            # First run exiftool to get comprehensive metadata
-            exif_metadata = self._extract_exiftool_metadata(file_path)
-            
-            # Get file system metadata
-            self._extract_filesystem_metadata(file_path)
-                    
-            # Then call the specific extractor for additional format-specific extraction
-            if extension in self.interesting_extensions:
-                self.interesting_extensions[extension](file_path)
-            else:
-                logger.warning(f"No specific metadata extractor available for {file_path}")
-                    
-        except Exception as e:
-            logger.error(f"Error processing {file_path}: {str(e)}")
-    
+        extension = os.path.splitext(file_path)[1].lower().lstrip('.')
+        record = self._doc(file_path)
+
+        if exif_metadata:
+            record['exiftool_metadata'] = exif_metadata
+            record['all_metadata'].update(self._flatten_metadata(exif_metadata))
+            self._process_key_metadata_fields(file_path, exif_metadata)
+
+        self._extract_filesystem_metadata(file_path)
+
+        extractor = self.interesting_extensions.get(extension)
+        if extractor:
+            extractor(file_path)
+        else:
+            logger.warning(f"No specific metadata extractor available for {file_path}")
+
     def _flatten_metadata(self, metadata, prefix=''):
         """Flatten nested metadata dictionaries for easier access and reporting"""
         result = {}
         if not metadata or not isinstance(metadata, dict):
             return result
-            
+
         for key, value in metadata.items():
             new_key = f"{prefix}{key}" if prefix else key
             if isinstance(value, dict):
                 result.update(self._flatten_metadata(value, f"{new_key}."))
             elif isinstance(value, list):
-                # Handle lists by converting them to strings
-                if all(isinstance(item, dict) for item in value):
-                    # If list contains dictionaries, flatten each one
+                if value and all(isinstance(item, dict) for item in value):
                     for i, item in enumerate(value):
                         result.update(self._flatten_metadata(item, f"{new_key}[{i}]."))
                 else:
-                    # Otherwise join the list elements
                     result[new_key] = ", ".join(str(item) for item in value)
             else:
                 result[new_key] = value
         return result
-    
+
     def _extract_filesystem_metadata(self, file_path):
-        """Extract metadata from the file system"""
+        """Record filesystem timestamps. They only stand in for document dates in local mode:
+        for downloaded files they are just the download time."""
         try:
             stat_info = os.stat(file_path)
-            
-            # Creation time (platform dependent)
-            if hasattr(stat_info, 'st_birthtime'):  # macOS
+            if hasattr(stat_info, 'st_birthtime'):  # macOS / BSD
                 creation_time = datetime.fromtimestamp(stat_info.st_birthtime)
-            else:  # Fallback to ctime which might be change time on some systems
+            else:  # ctime is inode change time on Linux, creation time on Windows
                 creation_time = datetime.fromtimestamp(stat_info.st_ctime)
-            
-            # Modification and access times
             modification_time = datetime.fromtimestamp(stat_info.st_mtime)
             access_time = datetime.fromtimestamp(stat_info.st_atime)
-            
-            # Store in document metadata
-            if file_path in self.document_metadata:
-                self.document_metadata[file_path]['all_metadata']['filesystem.creation_time'] = creation_time.isoformat()
-                self.document_metadata[file_path]['all_metadata']['filesystem.modification_time'] = modification_time.isoformat()
-                self.document_metadata[file_path]['all_metadata']['filesystem.access_time'] = access_time.isoformat()
-                self.document_metadata[file_path]['all_metadata']['filesystem.size'] = stat_info.st_size
-                self.document_metadata[file_path]['all_metadata']['filesystem.permissions'] = stat_info.st_mode
-                
-                # If no creation date from metadata, use filesystem creation time
-                if not self.document_metadata[file_path]['creation_date']:
-                    self.document_metadata[file_path]['creation_date'] = creation_time.isoformat()
-                    
-                # If no modification date from metadata, use filesystem modification time
-                if not self.document_metadata[file_path]['modification_date']:
-                    self.document_metadata[file_path]['modification_date'] = modification_time.isoformat()
-                    
-        except Exception as e:
-            logger.error(f"Error extracting filesystem metadata for {file_path}: {str(e)}")
-    
-    def _extract_exiftool_metadata(self, file_path):
-        """Extract complete metadata using exiftool"""
-        metadata = {}
-        try:
-            # Run exiftool with all metadata options
-            # -a (extract duplicate tags)
-            # -u (extract unknown tags)
-            # -g (group output by tag category)
-            # -j (JSON output)
-            # -x (exclude thumbnail data which can be large)
-            cmd = [self.exiftool_path, '-a', '-u', '-g', '-j', '-x', 'Thumbnail*', file_path]
-            result = subprocess.run(cmd, capture_output=True, text=True)
-            
-            if result.returncode == 0 and result.stdout:
-                # Parse JSON output
+
+            record = self._doc(file_path)
+            all_md = record['all_metadata']
+            all_md['filesystem.creation_time'] = creation_time.isoformat()
+            all_md['filesystem.modification_time'] = modification_time.isoformat()
+            all_md['filesystem.access_time'] = access_time.isoformat()
+            all_md['filesystem.size'] = stat_info.st_size
+            all_md['filesystem.permissions'] = oct(stat_info.st_mode & 0o7777)
+            if record.get('server_last_modified'):
+                all_md['http.last_modified'] = record['server_last_modified']
+
+            if self.use_filesystem_dates:
+                if not record['creation_date']:
+                    record['creation_date'] = creation_time.isoformat()
+                if not record['modification_date']:
+                    record['modification_date'] = modification_time.isoformat()
+        except OSError as e:
+            logger.error(f"Error extracting filesystem metadata for {file_path}: {e}")
+
+    def _run_exiftool_batch(self, files):
+        """Run exiftool over all files in a few batched processes. Returns {path: metadata}."""
+        results = {}
+        if not files:
+            return results
+
+        base_opts = ['-charset', 'filename=utf8', '-a', '-u', '-g', '-j', '-c', '%.8f', '-x', 'Thumbnail*']
+        batch_files = [fp for fp in files if '\n' not in fp and '\r' not in fp]
+        batches = [batch_files[i:i + EXIFTOOL_BATCH_SIZE] for i in range(0, len(batch_files), EXIFTOOL_BATCH_SIZE)]
+
+        def run_batch(batch):
+            batch_results = {}
+            fd, argfile = tempfile.mkstemp(prefix="sidikjari-exif-", suffix=".args")
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+                    fh.write("\n".join(batch) + "\n")
+                cmd = [self.exiftool_path] + base_opts + ['-@', argfile]
+                proc = subprocess.run(cmd, capture_output=True, timeout=600)
+                stdout = proc.stdout.decode('utf-8', errors='replace').strip()
+                if stdout:
+                    for item in json.loads(stdout):
+                        source = item.get('SourceFile')
+                        if source:
+                            batch_results[source] = item
+            except (subprocess.TimeoutExpired, json.JSONDecodeError, OSError) as e:
+                logger.error(f"exiftool batch failed: {e}")
+            finally:
                 try:
-                    exif_data = json.loads(result.stdout)
-                    if exif_data and isinstance(exif_data, list) and len(exif_data) > 0:
-                        metadata = exif_data[0]
-                        
-                        # Store all metadata in the document record
-                        if file_path in self.document_metadata:
-                            # Store the raw exiftool output
-                            self.document_metadata[file_path]['exiftool_metadata'] = metadata
-                            
-                            # Store ALL fields in a flattened structure for easy access
-                            flattened = self._flatten_metadata(metadata)
-                            self.document_metadata[file_path]['all_metadata'] = flattened
-                        
-                        # Extract key information for our collections
-                        self._process_key_metadata_fields(file_path, metadata)
-                        
-                        # Log metadata fields found for debugging
-                        logger.debug(f"Extracted {len(flattened)} metadata fields from {file_path}")
-                        
-                except json.JSONDecodeError:
-                    logger.error(f"Error parsing exiftool JSON output for {file_path}")
-            
-            # If we didn't get any metadata, try again with different options
-            if not metadata:
-                cmd = [self.exiftool_path, '-j', '-a', '-u', file_path]
-                result = subprocess.run(cmd, capture_output=True, text=True)
-                
-                if result.returncode == 0 and result.stdout:
-                    try:
-                        exif_data = json.loads(result.stdout)
-                        if exif_data and isinstance(exif_data, list) and len(exif_data) > 0:
-                            metadata = exif_data[0]
-                            
-                            # Store all metadata in the document record
-                            if file_path in self.document_metadata:
-                                self.document_metadata[file_path]['exiftool_metadata'] = metadata
-                                
-                                # Store ALL fields in a flattened structure for easy access
-                                flattened = self._flatten_metadata(metadata)
-                                self.document_metadata[file_path]['all_metadata'] = flattened
-                            
-                            # Extract key information for our collections
-                            self._process_key_metadata_fields(file_path, metadata)
-                    except json.JSONDecodeError:
-                        logger.error(f"Error parsing fallback exiftool JSON output for {file_path}")
-            
-        except Exception as e:
-            logger.error(f"Error running exiftool on {file_path}: {str(e)}")
-        
-        return metadata
-    
+                    os.remove(argfile)
+                except OSError:
+                    pass
+            return batch_results
+
+        workers = max(1, min(4, self.threads, len(batches)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            for batch_result in executor.map(run_batch, batches):
+                results.update(batch_result)
+
+        # exiftool echoes paths as given, but normalize in case it did not
+        normalized = {os.path.normpath(k): v for k, v in results.items()}
+        final = {}
+        for fp in files:
+            meta = results.get(fp) or normalized.get(os.path.normpath(fp))
+            if meta is None:
+                meta = self._exiftool_single(fp)
+            if meta:
+                final[fp] = meta
+        logger.info(f"exiftool returned metadata for {len(final)}/{len(files)} files")
+        return final
+
+    def _exiftool_single(self, file_path):
+        """Fallback for a file the batch run could not read (ungrouped output)."""
+        try:
+            proc = subprocess.run([self.exiftool_path, '-j', '-a', '-u', '-c', '%.8f', file_path],
+                                  capture_output=True, timeout=120)
+            stdout = proc.stdout.decode('utf-8', errors='replace').strip()
+            if stdout:
+                data = json.loads(stdout)
+                if data and isinstance(data, list):
+                    return data[0]
+        except (subprocess.TimeoutExpired, json.JSONDecodeError, OSError) as e:
+            logger.error(f"Error running exiftool on {file_path}: {e}")
+        return {}
+
     def _process_key_metadata_fields(self, file_path, metadata):
         """Process key metadata fields for intelligence gathering"""
-        # Flatten nested metadata structure if needed
-        flat_metadata = {}
-        for group_key, group_data in metadata.items():
-            if isinstance(group_data, dict):
-                for field_key, field_value in group_data.items():
-                    flat_metadata[f"{group_key}:{field_key}"] = field_value
-            else:
-                flat_metadata[group_key] = group_data
-        
-        # Look for author/creator information (different naming across file formats)
-        author_fields = ['Author', 'Creator', 'Artist', 'Owner', 'By-line', 
-                         'OwnerName', 'Microsoft:Author', 'XMP:Creator', 
-                         'EXIF:Artist', 'ID3:Artist', 'PDF:Author']
-        
+        record = self._doc(file_path)
+
+        def values_of(field):
+            value = self._get_nested_field(metadata, field)
+            if value is None or value == "":
+                return []
+            return value if isinstance(value, list) else [value]
+
+        author_fields = ['Author', 'Creator', 'Artist', 'Owner', 'By-line', 'OwnerName',
+                         'LastModifiedBy', 'Manager', 'XMP:Creator', 'PDF:Author']
         for field in author_fields:
-            value = self._get_nested_field(metadata, field)
-            if value:
-                if isinstance(value, list):
-                    for author in value:
-                        if author:
-                            self.users.add(author)
-                            if file_path in self.document_metadata:
-                                self.document_metadata[file_path]['authors'].add(author)
-                else:
-                    self.users.add(value)
-                    if file_path in self.document_metadata:
-                        self.document_metadata[file_path]['authors'].add(value)
-        
-        # Look for software information
-        software_fields = ['Software', 'Producer', 'CreatorTool', 'Generator', 
-                           'Application', 'SourceProgram', 'PDF:Producer', 
-                           'XMP:CreatorTool', 'APP14:Adobe']
-        
+            for value in values_of(field):
+                self._add_user(file_path, value)
+
+        # Office Application/AppVersion are handled by _extract_ooxml_properties
+        software_fields = ['Software', 'Producer', 'CreatorTool', 'Generator', 'SourceProgram',
+                           'PDF:Producer', 'XMP:CreatorTool']
         for field in software_fields:
+            for value in values_of(field):
+                self._add_software(file_path, value)
+
+        company = self._get_nested_field(metadata, 'Company')
+        if company and not record['company']:
+            record['company'] = self._clean_value(company)
+
+        for field in ['Title', 'DocumentName', 'Headline', 'ObjectName']:
             value = self._get_nested_field(metadata, field)
             if value:
-                if isinstance(value, list):
-                    for sw in value:
-                        if sw:
-                            self.software.add(sw)
-                            if file_path in self.document_metadata:
-                                self.document_metadata[file_path]['software'].add(sw)
-                else:
-                    self.software.add(value)
-                    if file_path in self.document_metadata:
-                        self.document_metadata[file_path]['software'].add(value)
-        
-        # Look for title information
-        title_fields = ['Title', 'DocumentName', 'Headline', 'ObjectName', 
-                        'XMP:Title', 'PDF:Title', 'ID3:Title']
-        
-        for field in title_fields:
-            value = self._get_nested_field(metadata, field)
-            if value and file_path in self.document_metadata:
-                self.document_metadata[file_path]['title'] = value
+                record['title'] = value
                 break
-        
-        # Look for subject/description information
-        subject_fields = ['Subject', 'Description', 'Caption', 'Comment', 
-                          'XMP:Description', 'PDF:Subject', 'ID3:Comment']
-        
-        for field in subject_fields:
+
+        for field in ['Subject', 'Description', 'Caption-Abstract', 'ImageDescription', 'Comment']:
             value = self._get_nested_field(metadata, field)
-            if value and file_path in self.document_metadata:
-                self.document_metadata[file_path]['subject'] = value
+            if value:
+                record['subject'] = value
                 break
-        
-        # Look for dates
-        creation_date_fields = ['CreateDate', 'DateTimeOriginal', 'CreationDate', 
-                               'DateCreated', 'PDF:CreationDate', 'XMP:CreateDate']
-        
-        for field in creation_date_fields:
+
+        for field in ['CreateDate', 'DateTimeOriginal', 'CreationDate', 'DateCreated']:
             value = self._get_nested_field(metadata, field)
-            if value and file_path in self.document_metadata:
-                self.document_metadata[file_path]['creation_date'] = value
+            if value:
+                record['creation_date'] = value
                 break
-        
-        modification_date_fields = ['ModifyDate', 'FileModifyDate', 'ModificationDate', 
-                                   'PDF:ModDate', 'XMP:ModifyDate']
-        
-        for field in modification_date_fields:
+
+        for field in ['ModifyDate', 'ModificationDate', 'MetadataDate']:
             value = self._get_nested_field(metadata, field)
-            if value and file_path in self.document_metadata:
-                self.document_metadata[file_path]['modification_date'] = value
+            if value:
+                record['modification_date'] = value
                 break
-        
-        # Extract GPS coordinates if available
-        gps_fields = {
-            'lat': ['GPSLatitude', 'GPS:GPSLatitude', 'XMP:GPSLatitude'],
-            'lon': ['GPSLongitude', 'GPS:GPSLongitude', 'XMP:GPSLongitude'],
-            'alt': ['GPSAltitude', 'GPS:GPSAltitude', 'XMP:GPSAltitude']
-        }
-        
-        gps_data = {}
-        for coord_type, fields in gps_fields.items():
-            for field in fields:
-                value = self._get_nested_field(metadata, field)
-                if value:
-                    gps_data[coord_type] = value
-                    break
-        
-        if gps_data and file_path in self.document_metadata:
-            self.document_metadata[file_path]['gps_data'] = gps_data
-        
-        # Look for device information
-        device_fields = ['Model', 'Make', 'DeviceManufacturer', 'DeviceModel', 
-                         'EXIF:Make', 'EXIF:Model', 'XMP:Device']
-        
+
+        lat = (self._get_nested_field(metadata, 'Composite:GPSLatitude')
+               or self._get_nested_field(metadata, 'GPSLatitude'))
+        lon = (self._get_nested_field(metadata, 'Composite:GPSLongitude')
+               or self._get_nested_field(metadata, 'GPSLongitude'))
+        if lat is not None and lon is not None:
+            lat_val = parse_gps_coordinate(lat, self._get_nested_field(metadata, 'GPSLatitudeRef'))
+            lon_val = parse_gps_coordinate(lon, self._get_nested_field(metadata, 'GPSLongitudeRef'))
+            if lat_val is not None and lon_val is not None and -90 <= lat_val <= 90 and -180 <= lon_val <= 180:
+                gps = {'lat': round(lat_val, 8), 'lon': round(lon_val, 8)}
+                alt = self._get_nested_field(metadata, 'GPSAltitude')
+                if alt is not None:
+                    gps['alt'] = alt
+                record['gps_data'] = gps
+
         device_info = {}
-        for field in device_fields:
+        for field in ['Make', 'Model', 'LensModel', 'SerialNumber', 'InternalSerialNumber',
+                      'DeviceManufacturer', 'DeviceModel', 'HostComputer']:
             value = self._get_nested_field(metadata, field)
             if value:
                 device_info[field] = value
-        
-        if device_info and file_path in self.document_metadata:
-            self.document_metadata[file_path]['device_info'] = device_info
-    
+        if device_info:
+            record['device_info'] = device_info
+
     def _get_nested_field(self, metadata, field_path):
-        """Get a field value from potentially nested metadata structure"""
-        parts = field_path.split(':')
-        
-        # Direct field access
-        if len(parts) == 1 and field_path in metadata:
+        """Look up 'Group:Tag' exactly, or a bare 'Tag' at top level or in any exiftool group."""
+        if not isinstance(metadata, dict):
+            return None
+        if ':' in field_path:
+            group, tag = field_path.split(':', 1)
+            group_data = metadata.get(group)
+            if isinstance(group_data, dict):
+                return group_data.get(tag)
+            return metadata.get(field_path)
+        if field_path in metadata and not isinstance(metadata[field_path], dict):
             return metadata[field_path]
-        
-        # Nested field access
-        if len(parts) > 1:
-            current = metadata
-            for part in parts:
-                if part in current:
-                    current = current[part]
-                else:
-                    return None
-            return current
-        
+        for group_name, group_data in metadata.items():
+            if group_name in ('File', 'System', 'ExifTool'):
+                continue
+            if isinstance(group_data, dict) and field_path in group_data:
+                return group_data[field_path]
         return None
 
     def extract_csv_metadata(self, file_path):
         """Extract metadata from CSV files"""
         try:
-            with open(file_path, 'r', newline='', encoding='utf-8-sig') as f:
-                csv_reader = csv.reader(f)
-                for row in csv_reader:
+            with open(file_path, 'r', newline='', encoding='utf-8-sig', errors='replace') as f:
+                for row in csv.reader(f):
                     for cell in row:
-                        if cell and isinstance(cell, str):
-                            self._extract_from_text(cell)
-        
-        except Exception as e:
-            logger.error(f"Error extracting CSV metadata from {file_path}: {str(e)}")
+                        if cell:
+                            self._extract_from_text(cell, file_path)
+        except (OSError, csv.Error) as e:
+            logger.error(f"Error extracting CSV metadata from {file_path}: {e}")
+
+    @staticmethod
+    def _format_pdf_date(value):
+        """D:YYYYMMDDHHmmSS... -> YYYY-MM-DD HH:MM:SS"""
+        match = re.match(r'D:(\d{4})(\d{2})?(\d{2})?(\d{2})?(\d{2})?(\d{2})?', str(value))
+        if not match:
+            return None
+        y, mo, d, h, mi, s = (g or '00' for g in match.groups())
+        return f"{y}-{mo if mo != '00' else '01'}-{d if d != '00' else '01'} {h}:{mi}:{s}"
 
     def extract_pdf_metadata(self, file_path):
-        """Extract enhanced metadata from PDF files"""
+        """Extract PDF document-info fields and text (exiftool output is merged separately)."""
+        record = self._doc(file_path)
         try:
-            with open(file_path, 'rb') as f:
-                pdf = PyPDF2.PdfReader(f)
-                info = pdf.metadata
-                
-                # Create document metadata record if it doesn't exist
-                if file_path not in self.document_metadata:
-                    self.document_metadata[file_path] = {
-                        'filename': os.path.basename(file_path),
-                        'file_path': file_path,
-                        'file_size': os.path.getsize(file_path),
-                        'file_type': 'pdf',
-                        'creation_date': None,
-                        'modification_date': None,
-                        'authors': set(),
-                        'software': set(),
-                        'title': None,
-                        'subject': None,
-                        'keywords': set(),
-                        'found_emails': set(),
-                        'found_urls': set(),
-                        'found_paths': set(),
-                        'found_hostnames': set(),
-                        'found_ip_addresses': set(),
-                        'all_metadata': {},  # Store ALL metadata fields here
-                        'exiftool_metadata': {}  # Store raw exiftool output here
-                    }
-                
-                # Process PDF metadata if available
-                if info:
-                    # Basic metadata fields
-                    if hasattr(info, 'author') and info.author:
-                        self.document_metadata[file_path]['authors'].add(info.author)
-                        self.users.add(info.author)
-                    
-                    if hasattr(info, 'creator') and info.creator:
-                        self.document_metadata[file_path]['software'].add(info.creator)
-                        self.software.add(info.creator)
-                        # Look for potential usernames in creator field
-                        if '\\' in info.creator:
-                            parts = info.creator.split('\\')
-                            if len(parts) > 1:
-                                self.users.add(parts[1])
-                                self.document_metadata[file_path]['authors'].add(parts[1])
-                    
-                    if hasattr(info, 'title') and info.title:
-                        self.document_metadata[file_path]['title'] = info.title
-                    
-                    if hasattr(info, 'subject') and info.subject:
-                        self.document_metadata[file_path]['subject'] = info.subject
-                    
-                    if hasattr(info, 'producer') and info.producer:
-                        self.document_metadata[file_path]['software'].add(info.producer)
-                        self.software.add(info.producer)
-                    
-                    # Parse creation and modification dates
-                    if '/CreationDate' in info:
-                        date_str = info['/CreationDate']
-                        if isinstance(date_str, str) and date_str.startswith('D:'):
-                            self.document_metadata[file_path]['creation_date'] = date_str[2:14]  # Extract date part
-                    
-                    if '/ModDate' in info:
-                        date_str = info['/ModDate']
-                        if isinstance(date_str, str) and date_str.startswith('D:'):
-                            self.document_metadata[file_path]['modification_date'] = date_str[2:14]  # Extract date part
-                    
-                    # Check for all metadata fields - process dictionary
-                    for key in info:
-                        try:
-                            value = info[key]
-                            if isinstance(value, str):
-                                # Store in all_metadata
-                                self.document_metadata[file_path]['all_metadata'][key] = value
-                                
-                                # Extract emails, URLs, and paths from metadata
-                                emails = re.findall(r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}', value)
-                                urls = re.findall(r'https?://(?:[-\w.]|(?:%[\da-fA-F]{2}))+', value)
-                                paths = re.findall(r'[A-Za-z]:\\(?:[^\\/:*?"<>|\r\n]+\\)*[^\\/:*?"<>|\r\n]*', value)
-                                
-                                if emails:
-                                    self.document_metadata[file_path]['found_emails'].update(emails)
-                                    self.emails.update(emails)
-                                
-                                if urls:
-                                    self.document_metadata[file_path]['found_urls'].update(urls)
-                                
-                                if paths:
-                                    self.document_metadata[file_path]['found_paths'].update(paths)
-                                    self.paths.update(paths)
-                        except Exception as sub_e:
-                            logger.debug(f"Error processing metadata field {key}: {sub_e}")
-                
-                # Also run exiftool for more comprehensive metadata
-                exiftool_metadata = self._extract_exiftool_metadata(file_path)
-                if exiftool_metadata:
-                    # Merge with existing metadata
-                    if 'all_metadata' not in self.document_metadata[file_path]:
-                        self.document_metadata[file_path]['all_metadata'] = {}
-                    
-                    flat_metadata = self._flatten_metadata(exiftool_metadata)
-                    self.document_metadata[file_path]['all_metadata'].update(flat_metadata)
-                
-                # Extract text content for further analysis
-                extracted_text = ""
+            reader = PdfReader(file_path, strict=False)
+            if reader.is_encrypted:
                 try:
-                    for page_num in range(len(pdf.pages)):
-                        page = pdf.pages[page_num]
-                        text = page.extract_text()
-                        if text:
-                            extracted_text += text + "\n"
-                            self._extract_from_text(text)
+                    reader.decrypt("")
+                except Exception:
+                    logger.info(f"PDF is encrypted, text not extracted: {file_path}")
+            info = reader.metadata
+            if info:
+                self._add_user(file_path, info.author)
+                if info.creator:
+                    self._add_software(file_path, info.creator)
+                    if '\\' in info.creator:
+                        parts = info.creator.split('\\')
+                        if len(parts) > 1:
+                            self._add_user(file_path, parts[1])
+                self._add_software(file_path, info.producer)
+                if info.title and not record['title']:
+                    record['title'] = info.title
+                if info.subject and not record['subject']:
+                    record['subject'] = info.subject
+                if not record['creation_date'] and info.get('/CreationDate'):
+                    record['creation_date'] = self._format_pdf_date(info.get('/CreationDate'))
+                if not record['modification_date'] and info.get('/ModDate'):
+                    record['modification_date'] = self._format_pdf_date(info.get('/ModDate'))
+
+                for key in info:
+                    try:
+                        value = info[key]
+                    except Exception:
+                        continue
+                    if isinstance(value, str):
+                        record['all_metadata'].setdefault(f"pdf.info.{key.lstrip('/')}", value)
+                        self._extract_from_text(value, file_path)
+
+            extracted_text = []
+            page_count = len(reader.pages)
+            for page_num in range(min(page_count, MAX_PDF_TEXT_PAGES)):
+                try:
+                    text = reader.pages[page_num].extract_text()
                 except Exception as text_e:
-                    logger.debug(f"Error extracting text from PDF {file_path}: {text_e}")
-                
-                # Store summary of extracted text for later analysis
-                text_sample = extracted_text[:2000] if len(extracted_text) > 2000 else extracted_text
-                self.document_content[file_path] = text_sample
-                    
+                    logger.debug(f"Error extracting text from page {page_num} of {file_path}: {text_e}")
+                    continue
+                if text:
+                    extracted_text.append(text)
+                    self._extract_from_text(text, file_path)
+            if page_count > MAX_PDF_TEXT_PAGES:
+                logger.info(f"{file_path}: text extracted from first {MAX_PDF_TEXT_PAGES} of {page_count} pages")
+            self.document_content[file_path] = "\n".join(extracted_text)[:2000]
         except Exception as e:
-            logger.error(f"Error extracting PDF metadata from {file_path}: {str(e)}")
+            logger.error(f"Error extracting PDF metadata from {file_path}: {e}")
+
+    def _extract_ooxml_properties(self, file_path):
+        """Read docProps/core.xml and docProps/app.xml from any OOXML (docx/xlsx/pptx) file."""
+        ns = {
+            'cp': 'http://schemas.openxmlformats.org/package/2006/metadata/core-properties',
+            'dc': 'http://purl.org/dc/elements/1.1/',
+            'ep': 'http://schemas.openxmlformats.org/officeDocument/2006/extended-properties',
+        }
+        record = self._doc(file_path)
+        try:
+            with zipfile.ZipFile(file_path) as zf:
+                names = set(zf.namelist())
+                if 'docProps/core.xml' in names and zf.getinfo('docProps/core.xml').file_size < MAX_ZIP_MEMBER_BYTES:
+                    root = ET.fromstring(zf.read('docProps/core.xml'))
+                    for tag in ('dc:creator', 'cp:lastModifiedBy'):
+                        node = root.find(tag, ns)
+                        if node is not None and node.text:
+                            self._add_user(file_path, node.text)
+                    for tag, label in (('dc:title', 'title'), ('dc:subject', 'subject')):
+                        node = root.find(tag, ns)
+                        if node is not None and node.text and not record[label]:
+                            record[label] = node.text
+                    node = root.find('cp:revision', ns)
+                    if node is not None and node.text:
+                        record['all_metadata'].setdefault('ooxml.revision', node.text)
+                if 'docProps/app.xml' in names and zf.getinfo('docProps/app.xml').file_size < MAX_ZIP_MEMBER_BYTES:
+                    root = ET.fromstring(zf.read('docProps/app.xml'))
+                    app = root.find('ep:Application', ns)
+                    version = root.find('ep:AppVersion', ns)
+                    if app is not None and app.text:
+                        self._add_software(file_path, f"{app.text} {version.text}" if version is not None and version.text else app.text)
+                    for tag in ('Company', 'Manager', 'Template'):
+                        node = root.find(f'ep:{tag}', ns)
+                        if node is not None and node.text:
+                            record['all_metadata'].setdefault(f'ooxml.{tag.lower()}', node.text)
+                            if tag == 'Company' and not record['company']:
+                                record['company'] = node.text
+                            elif tag == 'Manager':
+                                self._add_user(file_path, node.text)
+                            elif tag == 'Template':
+                                self._extract_from_text(node.text, file_path)
+        except (zipfile.BadZipFile, ET.ParseError, KeyError, OSError) as e:
+            logger.error(f"Error reading Office properties from {file_path}: {e}")
 
     def extract_docx_metadata(self, file_path):
-        """Extract metadata from DOCX files"""
+        """Extract metadata and text from DOCX files"""
+        self._extract_ooxml_properties(file_path)
         try:
             doc = docx.Document(file_path)
-            core_props = doc.core_properties
-            
-            # Extract creator info
-            if core_props.author:
-                self.users.add(core_props.author)
-            if core_props.last_modified_by:
-                self.users.add(core_props.last_modified_by)
-                
-            # Extract app version
-            if hasattr(core_props, 'revision') and core_props.revision:
-                self.software.add(f"Microsoft Word - {core_props.revision}")
-            
-            # Extract text for further analysis
             for para in doc.paragraphs:
-                self._extract_from_text(para.text)
-            
+                self._extract_from_text(para.text, file_path)
+            for table in doc.tables:
+                for row in table.rows:
+                    for cell in row.cells:
+                        self._extract_from_text(cell.text, file_path)
+            for section in doc.sections:
+                for part in (section.header, section.footer):
+                    for para in part.paragraphs:
+                        self._extract_from_text(para.text, file_path)
         except Exception as e:
-            logger.error(f"Error extracting DOCX metadata from {file_path}: {str(e)}")
+            logger.error(f"Error extracting DOCX text from {file_path}: {e}")
 
     def extract_xlsx_metadata(self, file_path):
-        """Extract metadata from XLSX files"""
+        """Extract metadata and cell text from XLSX files"""
+        self._extract_ooxml_properties(file_path)
+        wb = None
         try:
             wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
-            
-            # Extract metadata from workbook properties
-            if wb.properties.creator:
-                self.users.add(wb.properties.creator)
-            if wb.properties.lastModifiedBy:
-                self.users.add(wb.properties.lastModifiedBy)
-            
-            # Extract text from each sheet
-            for sheet_name in wb.sheetnames:
-                sheet = wb[sheet_name]
-                for row in sheet.iter_rows():
-                    for cell in row:
-                        if cell.value and isinstance(cell.value, str):
-                            self._extract_from_text(cell.value)
-            
+            for sheet in wb.worksheets:
+                for row in sheet.iter_rows(values_only=True):
+                    for value in row:
+                        if isinstance(value, str) and value:
+                            self._extract_from_text(value, file_path)
         except Exception as e:
-            logger.error(f"Error extracting XLSX metadata from {file_path}: {str(e)}")
+            logger.error(f"Error extracting XLSX text from {file_path}: {e}")
+        finally:
+            if wb is not None:
+                wb.close()
 
     def extract_pptx_metadata(self, file_path):
-        """Extract metadata from PPTX files"""
+        """Extract metadata and slide/notes text from PPTX files"""
+        self._extract_ooxml_properties(file_path)
+        text_tag = '{http://schemas.openxmlformats.org/drawingml/2006/main}t'
         try:
-            # PPTX files are ZIP files with XML content
             with zipfile.ZipFile(file_path) as zf:
-                # Extract core properties
-                if 'docProps/core.xml' in zf.namelist():
-                    with zf.open('docProps/core.xml') as f:
-                        xml_content = f.read()
-                        root = ET.fromstring(xml_content)
-                        
-                        # Extract creator
-                        creator = root.find('.//{http://purl.org/dc/elements/1.1/}creator')
-                        if creator is not None and creator.text:
-                            self.users.add(creator.text)
-                        
-                        # Extract last modified by
-                        last_modified_by = root.find('.//{http://schemas.openxmlformats.org/package/2006/metadata/core-properties}lastModifiedBy')
-                        if last_modified_by is not None and last_modified_by.text:
-                            self.users.add(last_modified_by.text)
-                
-                # Extract app properties
-                if 'docProps/app.xml' in zf.namelist():
-                    with zf.open('docProps/app.xml') as f:
-                        xml_content = f.read()
-                        root = ET.fromstring(xml_content)
-                        
-                        # Extract application
-                        application = root.find('.//{http://schemas.openxmlformats.org/officeDocument/2006/extended-properties}Application')
-                        if application is not None and application.text:
-                            self.software.add(application.text)
-                
-                # Extract slide content
-                for name in zf.namelist():
-                    if re.match(r'ppt/slides/slide[0-9]+\.xml', name):
-                        with zf.open(name) as f:
-                            xml_content = f.read()
-                            root = ET.fromstring(xml_content)
-                            
-                            # Extract text from each text run in slide
-                            for text_node in root.findall('.//*[@type="txBody"]//a:t', 
-                                                        namespaces={'a': 'http://schemas.openxmlformats.org/drawingml/2006/main'}):
-                                if text_node.text:
-                                    self._extract_from_text(text_node.text)
-        
-        except Exception as e:
-            logger.error(f"Error extracting PPTX metadata from {file_path}: {str(e)}")
+                for info in zf.infolist():
+                    if not re.match(r'ppt/(slides/slide|notesSlides/notesSlide)\d+\.xml$', info.filename):
+                        continue
+                    if info.file_size > MAX_ZIP_MEMBER_BYTES:
+                        continue
+                    root = ET.fromstring(zf.read(info.filename))
+                    for node in root.iter(text_tag):
+                        if node.text:
+                            self._extract_from_text(node.text, file_path)
+        except (zipfile.BadZipFile, ET.ParseError, OSError) as e:
+            logger.error(f"Error extracting PPTX text from {file_path}: {e}")
 
     def extract_image_metadata(self, file_path):
-        """Extract metadata from image files (EXIF data)"""
+        """Extract EXIF fields via Pillow (GPS and the full tag set come from exiftool)"""
         try:
             with Image.open(file_path) as img:
-                exif_data = img._getexif()
-                
-                if exif_data:
-                    for tag_id, value in exif_data.items():
-                        tag = TAGS.get(tag_id, tag_id)
-                        
-                        # Look for interesting EXIF tags
-                        if tag in ['Make', 'Model', 'Software']:
-                            self.software.add(f"{tag}: {value}")
-                        elif tag in ['Artist', 'Copyright', 'ImageDescription']:
-                            if isinstance(value, str):
-                                self.users.add(value)
-                                self._extract_from_text(value)
-                        
-                        # Some cameras/phones store GPS data
-                        elif tag == 'GPSInfo':
-                            # Process GPS data if needed
-                            pass
-        
+                exif_data = img.getexif()
+                for tag_id, value in exif_data.items():
+                    tag = TAGS.get(tag_id, tag_id)
+                    if tag in ('Make', 'Model', 'Software'):
+                        self._add_software(file_path, f"{tag}: {self._clean_value(value)}")
+                    elif tag == 'Artist':
+                        self._add_user(file_path, value)
+                    elif tag in ('Copyright', 'ImageDescription', 'XPAuthor', 'XPComment'):
+                        if isinstance(value, bytes):
+                            value = value.decode('utf-16-le' if str(tag).startswith('XP') else 'utf-8', errors='ignore')
+                        if isinstance(value, str):
+                            self._extract_from_text(value, file_path)
+                            if tag == 'XPAuthor':
+                                self._add_user(file_path, value)
         except Exception as e:
-            logger.error(f"Error extracting image metadata from {file_path}: {str(e)}")
+            logger.error(f"Error extracting image metadata from {file_path}: {e}")
 
-    def _extract_from_text(self, text):
-        """Extract useful information from text content"""
+    def _extract_from_text(self, text, file_path=None):
+        """Extract emails, URLs, domains, paths, usernames and IPs from text."""
         if not text or not isinstance(text, str):
             return
-        
-        # Extract email addresses
-        email_pattern = r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}'
-        emails = re.findall(email_pattern, text)
-        for email in emails:
-            self.emails.add(email)
-            # Extract domain from email
-            domain = email.split('@')[1]
-            self.internal_domains.add(domain)
-        
-        # Extract potential internal domain names
-        domain_pattern = r'(?:https?://)?(?:www\.)?([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})(?:/[^\s]*)?'
-        domains = re.findall(domain_pattern, text)
-        for domain in domains:
-            if not any(public_domain in domain for public_domain in ['google.com', 'microsoft.com', 'yahoo.com']):
-                self.internal_domains.add(domain)
-        
-        # Extract potential file paths
-        path_pattern = r'[A-Za-z]:\\(?:[^\\/:*?"<>|\r\n]+\\)*[^\\/:*?"<>|\r\n]*'
-        paths = re.findall(path_pattern, text)
-        for path in paths:
-            self.paths.add(path)
-            # Extract potential username from path
-            if 'Users\\' in path:
-                parts = path.split('Users\\')
-                if len(parts) > 1:
-                    user_path = parts[1].split('\\')[0]
-                    if user_path and user_path not in ['Public', 'All Users', 'Default']:
-                        self.users.add(user_path)
-        
-        # Extract potential IP addresses
-        ip_pattern = r'\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b'
-        ips = re.findall(ip_pattern, text)
-        for ip in ips:
+        record = self._doc(file_path) if file_path else None
+        found = defaultdict(set)
+
+        for email in _EMAIL_RE.findall(text):
+            email = email.strip('.').lower()
+            domain = plausible_domain(email.split('@', 1)[1], strong=True)
+            if domain:
+                found['emails'].add(email)
+                found['domains'].add(domain)
+
+        for url in _URL_RE.findall(text):
+            url = url.rstrip('.,;:')
+            found['urls'].add(url)
+            domain = plausible_domain(urlparse(url).hostname or '', strong=True)
+            if domain:
+                found['domains'].add(domain)
+
+        for candidate in _DOMAIN_RE.findall(text):
+            domain = plausible_domain(candidate)
+            if domain:
+                found['domains'].add(domain)
+
+        for path in _WIN_PATH_RE.findall(text) + _UNC_PATH_RE.findall(text):
+            path = path.strip().rstrip('.,;:)]}\'"')
+            if len(path) <= 3:
+                continue
+            found['paths'].add(path)
+            match = re.search(r'\\(?:Users|Documents and Settings)\\([^\\]+)', path, re.IGNORECASE)
+            if match and match.group(1).lower() not in ('public', 'all users', 'default', 'default user'):
+                found['users'].add(match.group(1))
+        for match in _UNIX_HOME_RE.finditer(text):
+            found['paths'].add(match.group(0))
+            if match.group(1).lower() not in ('shared', 'guest'):
+                found['users'].add(match.group(1))
+
+        for ip in _IPV4_RE.findall(text):
             try:
-                # Validate IP address
-                ipaddress.ip_address(ip)
-                # Exclude common non-internal IPs
-                if not ip.startswith(('127.', '255.', '0.')):
-                    self.ip_addresses.add(ip)
+                ip_obj = ipaddress.ip_address(ip)
             except ValueError:
-                pass
-        
-        # Extract hostnames (server names)
-        hostname_pattern = r'\b([a-zA-Z0-9-]{2,}(?:\.[a-zA-Z0-9-]+)*)\b'
-        for match in re.finditer(hostname_pattern, text):
-            hostname = match.group(1)
-            if len(hostname) > 2 and not any(c.isdigit() for c in hostname):
-                if re.match(r'^[a-zA-Z0-9-]+$', hostname):
-                    # Exclude common words
-                    common_words = ['http', 'https', 'www', 'com', 'net', 'org']
-                    if hostname.lower() not in common_words:
-                        self.hosts.add(hostname)
+                continue
+            if not (ip_obj.is_loopback or ip_obj.is_unspecified or ip_obj.is_multicast
+                    or ip.startswith('255.')):
+                found['ips'].add(ip)
+
+        with self._lock:
+            self.emails.update(found['emails'])
+            self.internal_domains.update(found['domains'])
+            self.paths.update(found['paths'])
+            self.ip_addresses.update(found['ips'])
+        for user in found['users']:
+            self._add_user(file_path, user)
+        if record is not None:
+            record['found_emails'].update(found['emails'])
+            record['found_urls'].update(found['urls'])
+            record['found_paths'].update(found['paths'])
+            record['found_hostnames'].update(found['domains'])
+            record['found_ip_addresses'].update(found['ips'])
 
     def _analyze_metadata(self):
-        """Analyze collected metadata to find relationships"""
+        """Group findings by domain and resolve discovered domains in parallel."""
         logger.info(f"{Fore.GREEN}Analyzing collected metadata{Style.RESET_ALL}")
 
-        # Group data by domain
         domain_data = defaultdict(lambda: {
             'users': set(),
             'emails': set(),
@@ -1367,68 +1827,66 @@ class Sidikjari:
             'software': set()
         })
 
-        # Process emails
         for email in self.emails:
             if '@' in email:
-                username, domain = email.split('@')
+                username, domain = email.rsplit('@', 1)
                 domain_data[domain]['users'].add(username)
                 domain_data[domain]['emails'].add(email)
 
-        # Process domains and IPs
-        for domain in self.internal_domains:
+        def resolve(domain):
             try:
-                # Try to resolve domain to IP
-                answers = dns_resolve(domain, 'A')
-                for answer in answers:
-                    ip = answer.to_text()
-                    domain_data[domain]['ips'].add(ip)
-                    self.ip_addresses.add(ip)
-            except:
-                pass
+                return domain, [answer.to_text() for answer in dns_resolve(domain, 'A', lifetime=2.0)]
+            except (dns.exception.DNSException, OSError, ValueError):
+                return domain, []
 
-        # Generate domain report
-        self.generate_reports(domain_data)
+        domains = sorted(self.internal_domains)
+        if domains:
+            logger.info(f"Resolving {len(domains)} discovered domain(s)")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(32, self.threads * 2)) as executor:
+                for domain, ips in executor.map(resolve, domains):
+                    for ip in ips:
+                        domain_data[domain]['ips'].add(ip)
+                        self.ip_addresses.add(ip)
+
+        self.domain_data = domain_data
 
     def generate_reports(self, domain_data=None):
-        """Generate HTML report with enhanced features"""
+        """Generate the HTML report. Returns the report path, or None on failure."""
         logger.info(f"{Fore.GREEN}Generating report{Style.RESET_ALL}")
-        
-        # Store domain_data as a class attribute if provided
+
         if domain_data:
             self.domain_data = domain_data
-        
-        # Determine the target domain from target_url if available
+
         target_domain = None
         if self.target_url:
-            parsed_url = urlparse(self.target_url)
-            target_domain = parsed_url.netloc.lower()
+            target_domain = (urlparse(self.target_url).hostname or '').lower()
             if target_domain.startswith('www.'):
                 target_domain = target_domain[4:]
-        
-        # If we have a target domain, preprocess WHOIS data
+
         domain_info = None
+        target_ip = None
         if target_domain:
             try:
-                # Force WHOIS data collection before report generation
+                target_ip = ipaddress.ip_address(target_domain.strip('[]'))
+            except ValueError:
+                target_ip = None
+        if target_ip is not None:
+            logger.info(f"Target is an IP address ({target_ip}); skipping WHOIS/DNS domain lookups")
+            if target_ip.is_global:
+                self._get_ip_info(str(target_ip), str(target_ip))
+            domain_info = {'is_ip': True, 'ip_addresses': [str(target_ip)]}
+        elif target_domain:
+            try:
                 domain_info = self._analyze_domain_info(target_domain)
                 logger.info(f"Collected WHOIS data for {target_domain}")
             except Exception as e:
-                logger.error(f"Error collecting WHOIS data: {str(e)}")
-        
-        # Generate HTML report
-        report_filename = "Sidikjari_report.html"
-        report_path = os.path.join(self.output_dir, report_filename)
-        
-        try:
-            self._generate_html_report(report_path, target_domain, domain_info)
+                logger.error(f"Error collecting WHOIS data: {e}")
+
+        report_path = os.path.join(self.output_dir, "Sidikjari_report.html")
+        if self._generate_html_report(report_path, target_domain, domain_info):
             logger.info(f"{Fore.GREEN}Report generated: {report_path}{Style.RESET_ALL}")
-            return [report_path]
-        except Exception as e:
-            logger.error(f"Error generating HTML report: {str(e)}")
-            # Print traceback for debugging
-            import traceback
-            logger.error(traceback.format_exc())
-            return []
+            return report_path
+        return None
 
     def _analyze_domain_info(self, domain):
         """Gather comprehensive information about a specific domain"""
@@ -1608,10 +2066,8 @@ class Sidikjari:
                     if ns_matches:
                         domain_info['name_servers'] = [ns.strip() for ns in ns_matches]
         except Exception as e:
-            logger.error(f"Error getting WHOIS information for {domain}: {str(e)}")
-            # Print traceback for debugging
-            import traceback
-            logger.error(traceback.format_exc())
+            logger.error(f"Error getting WHOIS information for {domain}: {e}")
+            logger.debug("WHOIS traceback", exc_info=True)
 
         # Get DNS A records
         try:
@@ -1653,39 +2109,13 @@ class Sidikjari:
 
         return domain_info
 
-    def _map_contact_attribute(self, contact_dict, attr_name, attr_value):
-        """Map WHOIS attributes to contact fields"""
-        attr_lower = attr_name.lower()
-        
-        # Process name fields
-        if any(name_field in attr_lower for name_field in ['name', 'registrant', 'admin', 'tech']):
-            if 'name' in attr_lower or attr_lower in ['registrant', 'admin', 'tech']:
-                contact_dict['name'] = attr_value
-        
-        # Process organization fields
-        elif any(org_field in attr_lower for org_field in ['organization', 'org', 'company']):
-            contact_dict['organization'] = attr_value
-        
-        # Process email fields
-        elif 'email' in attr_lower:
-            contact_dict['email'] = attr_value
-        
-        # Process phone fields
-        elif 'phone' in attr_lower:
-            contact_dict['phone'] = attr_value
-        
-        # Process address fields
-        elif any(addr_field in attr_lower for addr_field in ['address', 'street', 'city', 'state', 'country']):
-            if contact_dict['address']:
-                contact_dict['address'] = f"{contact_dict['address']}, {attr_value}"
-            else:
-                contact_dict['address'] = attr_value
-
     def _get_ip_info(self, ip, associated_domain=None):
         """Get detailed information about an IP address"""
         if ip in self.ip_info:
+            if associated_domain:
+                self.ip_info[ip]['associated_domains'].add(associated_domain)
             return self.ip_info[ip]
-            
+
         ip_data = {
             'cidr': None,
             'asn': None,
@@ -1694,1123 +2124,702 @@ class Sidikjari:
             'associated_domains': set(),
             'reverse_dns': None
         }
-        
         if associated_domain:
             ip_data['associated_domains'].add(associated_domain)
-        
-        # Try to get WHOIS information for the IP
+
         try:
-            ip_whois = IPWhois(ip)
-            results = ip_whois.lookup_rdap()
-            
+            results = IPWhois(ip).lookup_rdap(depth=0)
             if results:
-                if 'network' in results and 'cidr' in results['network']:
-                    ip_data['cidr'] = results['network']['cidr']
-                
-                if 'asn' in results:
-                    ip_data['asn'] = results['asn']
-                    
-                if 'asn_description' in results:
-                    ip_data['organization'] = results['asn_description']
-                    
-                if 'network' in results and 'country' in results['network']:
-                    ip_data['country'] = results['network']['country']
+                network = results.get('network') or {}
+                ip_data['cidr'] = network.get('cidr')
+                ip_data['country'] = network.get('country')
+                ip_data['asn'] = results.get('asn')
+                ip_data['organization'] = results.get('asn_description')
         except Exception as e:
-            logger.warning(f"Error getting WHOIS information for IP {ip}: {str(e)}")
-        
-        # Try reverse DNS lookup
+            logger.warning(f"Error getting WHOIS information for IP {ip}: {e}")
+
         try:
-            hostname, _, _ = socket.gethostbyaddr(ip)
-            ip_data['reverse_dns'] = hostname
-        except:
+            ip_data['reverse_dns'] = socket.gethostbyaddr(ip)[0]
+        except (socket.herror, socket.gaierror, OSError):
             pass
-        
+
         self.ip_info[ip] = ip_data
         return ip_data
 
-    def _generate_html_report(self, report_path, target_domain, domain_info=None):
+    # ------------------------------------------------------------------
+    # Report
+    # ------------------------------------------------------------------
 
+    @staticmethod
+    def _fmt(value):
+        """Display form of a value (lists joined, datetimes formatted), HTML-escaped."""
+        if isinstance(value, (list, tuple, set)):
+            return esc(", ".join(Sidikjari._fmt_raw(v) for v in value))
+        return esc(Sidikjari._fmt_raw(value))
+
+    @staticmethod
+    def _fmt_raw(value):
+        if isinstance(value, datetime):
+            return value.strftime('%Y-%m-%d %H:%M:%S')
+        if isinstance(value, (dict, list)):
+            return json.dumps(value, default=str, ensure_ascii=False)
+        return "" if value is None else str(value)
+
+    def _write_kv_rows(self, f, rows, table_class=None):
+        cls = f" class='{table_class}'" if table_class else ""
+        f.write(f"<table{cls}>")
+        for label, value in rows:
+            f.write(f"<tr><td class='key-column'>{esc(label)}</td><td class='value-column'>{self._fmt(value)}</td></tr>")
+        f.write("</table>")
+
+    def _write_list(self, f, heading, items):
+        if not items:
+            return
+        f.write(f"<h4>{esc(heading)}</h4><ul>")
+        for item in sorted(items, key=lambda v: str(v).lower()):
+            f.write(f"<li>{esc(item)}</li>")
+        f.write("</ul>")
+
+    def _report_background_css(self):
+        """Optional local background image (assets/report_background.jpg or .png), embedded."""
+        for name, mime in (("report_background.jpg", "image/jpeg"), ("report_background.png", "image/png")):
+            if os.path.exists(os.path.join(ASSETS_DIR, name)):
+                uri = asset_data_uri(name, mime=mime)
+                return (f"background-image: url('{uri}'); background-attachment: fixed; "
+                        "background-size: contain; background-repeat: no-repeat; background-position: center;")
+        return ""
+
+    def _generate_html_report(self, report_path, target_domain, domain_info=None):
+        """Write the HTML report. Every dynamic value is escaped; no external scripts are loaded."""
+        documents_by_type = defaultdict(list)
+        for file_path, metadata in self.document_metadata.items():
+            documents_by_type[metadata['file_type']].append((file_path, metadata))
+
+        temp_path = report_path + ".tmp"
         try:
-            # Group documents by file type
-            documents_by_type = {}
-            for file_path, metadata in self.document_metadata.items():
-                file_type = metadata['file_type']
-                if file_type not in documents_by_type:
-                    documents_by_type[file_type] = []
-                documents_by_type[file_type].append((file_path, metadata))
-            
-            with open(report_path, 'w') as f:
-                # HTML header with background image
+            with open(temp_path, 'w', encoding='utf-8') as f:
                 f.write("""<!DOCTYPE html>
-    <html>
-    <head>
-        <title>Sidikjari Metadata Analysis Report</title>
-        <style>
-            body { 
-                font-family: Arial, sans-serif; 
-                margin: 20px; 
-                background-image: url('https://static.wixstatic.com/media/488c5b_8bd517d20d2b446e906385dec6bf1898~mv2.jpg');
-                background-attachment: fixed;
-                background-size: contain;
-                background-repeat: no-repeat;
-                background-position: center;
-                background-color: #ffffff;
-                position: relative;
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="referrer" content="no-referrer">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Sidikjari Metadata Analysis Report</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            margin: 20px;
+            background-color: #ffffff;
+            position: relative;
+            """ + self._report_background_css() + """
+        }
+        body::before {
+            content: "";
+            position: fixed;
+            top: 0; left: 0; width: 100%; height: 100%;
+            background-color: rgba(255, 255, 255, 0.8);
+            z-index: -1;
+        }
+        h1 { color: #2c3e50; }
+        h2 { color: #3498db; margin-top: 30px; }
+        h3 { color: #2980b9; }
+        .container {
+            max-width: 1200px;
+            margin: 0 auto;
+            background-color: rgba(255, 255, 255, 0.9);
+            padding: 20px;
+            border-radius: 10px;
+            box-shadow: 0 0 10px rgba(0,0,0,0.1);
+        }
+        .section { margin-bottom: 30px; padding: 20px; border: 1px solid #ddd; border-radius: 5px; background-color: #ffffff; }
+        .metadata-item { margin-bottom: 20px; padding: 10px; background-color: #f9f9f9; border-radius: 5px; }
+        table { width: 100%; border-collapse: collapse; margin-bottom: 20px; }
+        th, td { padding: 8px; text-align: left; border-bottom: 1px solid #ddd; vertical-align: top; }
+        th { background-color: #f2f2f2; }
+        .footer { margin-top: 50px; text-align: center; font-size: 12px; color: #7f8c8d; }
+        .metadata-table { font-size: 12px; }
+        .key-column { width: 40%; font-weight: bold; }
+        .value-column { width: 60%; word-break: break-word; white-space: pre-wrap; }
+        .collapsible {
+            background-color: #3498db;
+            color: white;
+            cursor: pointer;
+            padding: 12px;
+            width: 100%;
+            border: none;
+            text-align: left;
+            outline: none;
+            font-size: 16px;
+            font-weight: bold;
+            border-radius: 5px 5px 0 0;
+            margin-top: 20px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        .active, .collapsible:hover { background-color: #2980b9; }
+        .document-type-content {
+            padding: 0 18px;
+            max-height: 0;
+            overflow: hidden;
+            transition: max-height 0.3s ease-out;
+            background-color: #f9f9f9;
+            border-radius: 0 0 5px 5px;
+            border: 1px solid #ddd;
+            border-top: none;
+        }
+        .document-count {
+            background-color: white;
+            color: #3498db;
+            border-radius: 50%;
+            padding: 2px 8px;
+            font-size: 14px;
+        }
+        .collapsible:after { content: '\\02795'; font-size: 13px; color: white; margin-left: 5px; }
+        .active:after { content: "\\2796"; }
+    </style>
+    <script>
+        document.addEventListener('DOMContentLoaded', function() {
+            var coll = document.getElementsByClassName("collapsible");
+            for (var i = 0; i < coll.length; i++) {
+                coll[i].addEventListener("click", function() {
+                    this.classList.toggle("active");
+                    var content = this.nextElementSibling;
+                    if (content.style.maxHeight) {
+                        content.style.maxHeight = null;
+                    } else {
+                        content.style.maxHeight = content.scrollHeight + "px";
+                    }
+                });
             }
-            body::before {
-                content: "";
-                position: fixed;
-                top: 0;
-                left: 0;
-                width: 100%;
-                height: 100%;
-                background-color: rgba(255, 255, 255, 0.8); /* 80% opacity white overlay */
-                z-index: -1;
-            }
-            h1 { color: #2c3e50; }
-            h2 { color: #3498db; margin-top: 30px; }
-            h3 { color: #2980b9; }
-            .container { 
-                max-width: 1200px; 
-                margin: 0 auto; 
-                background-color: rgba(255, 255, 255, 0.9);
-                padding: 20px;
-                border-radius: 10px;
-                box-shadow: 0 0 10px rgba(0,0,0,0.1);
-            }
-            .section { margin-bottom: 30px; padding: 20px; border: 1px solid #ddd; border-radius: 5px; background-color: #ffffff; }
-            .metadata-item { margin-bottom: 20px; padding: 10px; background-color: #f9f9f9; border-radius: 5px; }
-            table { width: 100%; border-collapse: collapse; margin-bottom: 20px; }
-            th, td { padding: 8px; text-align: left; border-bottom: 1px solid #ddd; }
-            th { background-color: #f2f2f2; }
-            .footer { margin-top: 50px; text-align: center; font-size: 12px; color: #7f8c8d; }
-            .metadata-table { font-size: 12px; }
-            .key-column { width: 40%; font-weight: bold; }
-            .value-column { width: 60%; word-break: break-word; }
-            .debug-info { margin: 20px; padding: 10px; background-color: #ffe0e0; border: 1px solid #ffcccc; display: none; }
-            
-            /* Collapsible section styles */
-            .collapsible {
-                background-color: #3498db;
-                color: white;
-                cursor: pointer;
-                padding: 12px;
-                width: 100%;
-                border: none;
-                text-align: left;
-                outline: none;
-                font-size: 16px;
-                font-weight: bold;
-                border-radius: 5px 5px 0 0;
-                margin-top: 20px;
-                display: flex;
-                justify-content: space-between;
-                align-items: center;
-            }
-            .active, .collapsible:hover {
-                background-color: #2980b9;
-            }
-            .document-type-content {
-                padding: 0 18px;
-                max-height: 0;
-                overflow: hidden;
-                transition: max-height 0.3s ease-out;
-                background-color: #f9f9f9;
-                border-radius: 0 0 5px 5px;
-                border: 1px solid #ddd;
-                border-top: none;
-            }
-            .document-count {
-                background-color: white;
-                color: #3498db;
-                border-radius: 50%;
-                padding: 2px 8px;
-                font-size: 14px;
-            }
-            /* CSS for toggle icon */
-            .collapsible:after {
-                content: '\\02795'; /* Unicode character for "plus" sign (+) */
-                font-size: 13px;
-                color: white;
-                margin-left: 5px;
-            }
-            .active:after {
-                content: "\\2796"; /* Unicode character for "minus" sign (-) */
-            }
-        </style>
-        <script>
-            document.addEventListener('DOMContentLoaded', function() {
-                var coll = document.getElementsByClassName("collapsible");
-                for (var i = 0; i < coll.length; i++) {
-                    coll[i].addEventListener("click", function() {
-                        this.classList.toggle("active");
-                        var content = this.nextElementSibling;
-                        if (content.style.maxHeight) {
-                            content.style.maxHeight = null;
-                        } else {
-                            content.style.maxHeight = content.scrollHeight + "px";
-                        }
-                    });
-                }
-                
-                // Expand the first section by default
-                if (coll.length > 0) {
-                    coll[0].click();
-                }
-            });
-        </script>
-    </head>
-    <body>
-        <div class="container">
-            <h1>Sidikjari Metadata Analysis Report</h1>
-    """)
-    
-                # Target information
-                f.write(f"<p><strong>Target:</strong> {self.target_url if self.target_url else self.input_dir}</p>")
-                
-                # Website Screenshot section (if applicable)
+            if (coll.length > 0) { coll[0].click(); }
+        });
+    </script>
+</head>
+<body>
+    <div class="container">
+        <h1>Sidikjari Metadata Analysis Report</h1>
+""")
+                target_label = self.target_url if self.target_url else self.input_dir
+                f.write(f"<p><strong>Target:</strong> {esc(target_label)}</p>")
+                f.write(f"<p><strong>Generated:</strong> {esc(datetime.now().strftime('%Y-%m-%d %H:%M:%S'))} "
+                        f"&middot; Sidikjari {esc(get_version())}</p>")
+
+                self._generate_findings_summary(f)
+
                 if self.target_url:
                     self._generate_screenshot_section(f, self.target_url)
-                    
-                    # Add form screenshots section if forms were found
-                    if hasattr(self, 'form_data') and self.form_data:
+                    if self.form_data:
                         self._generate_form_screenshots_section(f)
-                
-                # Domain Information
+
                 if target_domain:
-                    # If domain_info was not provided, try to get it now
-                    if domain_info is None:
-                        try:
-                            domain_info = self._analyze_domain_info(target_domain)
-                        except Exception as e:
-                            f.write(f"<div class='debug-info'>Error collecting domain info: {str(e)}</div>")
-                    
-                    if domain_info:
-                        f.write("<div class='section'>")
-                        f.write("<h2>DOMAIN INFORMATION</h2>")
-                        f.write(f"<p><strong>Domain:</strong> {target_domain}</p>")
-                        
-                        # Registrant Information
-                        f.write("<h3>Registrant Information</h3>")
-                        
-                        # Debug info - uncomment by changing display:none to display:block in CSS
-                        f.write("<div class='debug-info'>")
-                        f.write("<strong>Debug:</strong> Registrant fields available: ")
-                        f.write(", ".join([k for k, v in domain_info['registrant'].items() if v]))
-                        f.write("</div>")
-                        
-                        f.write("<table>")
-                        
-                        for field, label in [
-                            ('name', 'Name'),
-                            ('organization', 'Organization'),
-                            ('email', 'Email'),
-                            ('phone', 'Phone'),
-                            ('fax', 'Fax'),
-                            ('street', 'Street'),
-                            ('city', 'City'),
-                            ('state', 'State/Province'),
-                            ('postal_code', 'Postal Code'),
-                            ('country', 'Country')
-                        ]:
-                            value = domain_info['registrant'].get(field)
-                            if value:
-                                f.write(f"<tr><td>{label}</td><td>{value}</td></tr>")
-                        
-                        # If no registrant data was found, display a message
-                        if not any(domain_info['registrant'].values()):
-                            f.write("<tr><td colspan='2'>No registrant information available</td></tr>")
-                        
-                        f.write("</table>")
-                        
-                        # Admin Information
-                        f.write("<h3>Admin Information</h3>")
-                        f.write("<table>")
-                        
-                        for field, label in [
-                            ('name', 'Name'),
-                            ('organization', 'Organization'),
-                            ('email', 'Email'),
-                            ('phone', 'Phone'),
-                            ('fax', 'Fax'),
-                            ('street', 'Street'),
-                            ('city', 'City'),
-                            ('state', 'State/Province'),
-                            ('postal_code', 'Postal Code'),
-                            ('country', 'Country')
-                        ]:
-                            value = domain_info['admin'].get(field)
-                            if value:
-                                f.write(f"<tr><td>{label}</td><td>{value}</td></tr>")
-                        
-                        # If no admin data was found, display a message
-                        if not any(domain_info['admin'].values()):
-                            f.write("<tr><td colspan='2'>No admin information available</td></tr>")
-                        
-                        f.write("</table>")
-                        
-                        # Tech Information
-                        f.write("<h3>Tech Information</h3>")
-                        f.write("<table>")
-                        
-                        for field, label in [
-                            ('name', 'Name'),
-                            ('organization', 'Organization'),
-                            ('email', 'Email'),
-                            ('phone', 'Phone'),
-                            ('fax', 'Fax'),
-                            ('street', 'Street'),
-                            ('city', 'City'),
-                            ('state', 'State/Province'),
-                            ('postal_code', 'Postal Code'),
-                            ('country', 'Country')
-                        ]:
-                            value = domain_info['tech'].get(field)
-                            if value:
-                                f.write(f"<tr><td>{label}</td><td>{value}</td></tr>")
-                        
-                        # If no tech data was found, display a message
-                        if not any(domain_info['tech'].values()):
-                            f.write("<tr><td colspan='2'>No tech information available</td></tr>")
-                        
-                        f.write("</table>")
-                        
-                        # General domain information
-                        f.write("<h3>Domain Details</h3>")
-                        
-                        # Debug info - uncomment by changing display:none to display:block in CSS
-                        f.write("<div class='debug-info'>")
-                        f.write("<strong>Debug:</strong> Domain fields available: ")
-                        f.write(", ".join([k for k, v in domain_info.items() if v and not isinstance(v, dict)]))
-                        f.write("</div>")
-                        
-                        f.write("<table>")
-                        
-                        if domain_info.get('registrar'):
-                            f.write(f"<tr><td>Registrar</td><td>{domain_info['registrar']}</td></tr>")
-                        
-                        if domain_info.get('creation_date'):
-                            f.write(f"<tr><td>Creation Date</td><td>{domain_info['creation_date']}</td></tr>")
-                        
-                        if domain_info.get('update_date'):
-                            f.write(f"<tr><td>Updated Date</td><td>{domain_info['update_date']}</td></tr>")
-                        
-                        if domain_info.get('expiration_date'):
-                            f.write(f"<tr><td>Expiration Date</td><td>{domain_info['expiration_date']}</td></tr>")
-                        
-                        # If no domain details were found, display a message
-                        if not any(domain_info.get(field) for field in ['registrar', 'creation_date', 'update_date', 'expiration_date']):
-                            f.write("<tr><td colspan='2'>No domain details available</td></tr>")
-                        
-                        f.write("</table>")
-                        
-                        # Domain Status
-                        if domain_info.get('domain_status'):
-                            f.write("<h3>Domain Status</h3>")
-                            f.write("<ul>")
-                            for status in domain_info['domain_status']:
-                                f.write(f"<li>{status}</li>")
-                            f.write("</ul>")
-                        
-                        # Name Servers
-                        if domain_info.get('name_servers'):
-                            f.write("<h3>Name Servers</h3>")
-                            f.write("<ul>")
-                            for ns in domain_info['name_servers']:
-                                f.write(f"<li>{ns}</li>")
-                            f.write("</ul>")
-                        
-                        f.write("</div>")
+                    self._generate_domain_section(f, target_domain, domain_info)
 
-                        # MX Records - Add this section
-                        if domain_info.get('mx_records'):
-                            f.write("<h3>MX Records</h3>")
-                            f.write("<ul>")
-                            for mx in domain_info['mx_records']:
-                                f.write(f"<li>{mx}</li>")
-                            f.write("</ul>")
-                        
-                        f.write("</div>")  # End of domain info section
-
-                        # SSL Certificate Information (right after domain info)
-                        if self.target_url:
-                            self._generate_ssl_certificate_section(f, self.target_url, domain_info)
-                        
-                        # IP Address Information
-                        if domain_info.get('ip_addresses'):
-                            f.write("<div class='section'>")
-                            f.write("<h2>IP ADDRESS INFORMATION</h2>")
-                            
-                            for ip in domain_info['ip_addresses']:
-                                f.write(f"<h3>{target_domain} -> {ip}</h3>")
-                                
-                                f.write("<table>")
-                                if ip in self.ip_info:
-                                    ip_data = self.ip_info[ip]
-                                    if ip_data.get('cidr'):
-                                        f.write(f"<tr><td>IP CIDR</td><td>{ip_data['cidr']}</td></tr>")
-                                    
-                                    if ip_data.get('asn'):
-                                        asn_info = f"{ip_data['asn']}"
-                                        if ip_data.get('organization'):
-                                            asn_info += f" ({ip_data['organization']})"
-                                        f.write(f"<tr><td>Origin AS</td><td>{asn_info}</td></tr>")
-                                    
-                                    if ip_data.get('country'):
-                                        f.write(f"<tr><td>Country</td><td>{ip_data['country']}</td></tr>")
-                                    
-                                    if ip_data.get('reverse_dns'):
-                                        f.write(f"<tr><td>Reverse DNS</td><td>{ip_data['reverse_dns']}</td></tr>")
-                                else:
-                                    f.write("<tr><td colspan='2'>No detailed IP information available</td></tr>")
-                                f.write("</table>")
-                            
-                            f.write("</div>")
-                    else:
-                        f.write("<div class='section'>")
-                        f.write("<h2>DOMAIN INFORMATION</h2>")
-                        f.write(f"<p><strong>Domain:</strong> {target_domain}</p>")
-                        f.write("<p>No WHOIS information could be retrieved for this domain.</p>")
-                        f.write("</div>")
-                
-                # GPS Map section (if there are documents with GPS data)
                 self._generate_gps_map_section(f)
-                
-                # Relationship Graph
                 self._generate_relationship_graph(f)
-                
-                # Document Metadata section - now with collapsible sections by file type
-                f.write("<div class='section'>")
-                f.write("<h2>DOCUMENT METADATA INFORMATION</h2>")
-                
-                if self.document_metadata:
-                    # Organize file types in a preferred order with friendly names
-                    file_type_names = {
-                        'pdf': 'PDF Documents',
-                        'docx': 'Word Documents',
-                        'xlsx': 'Excel Spreadsheets',
-                        'pptx': 'PowerPoint Presentations',
-                        'jpg': 'JPEG Images',
-                        'jpeg': 'JPEG Images',
-                        'png': 'PNG Images',
-                        'gif': 'GIF Images',
-                        'csv': 'CSV Files'
-                    }
-                    
-                    # Sort file types by count (most documents first) and then alphabetically
-                    sorted_file_types = sorted(
-                        documents_by_type.keys(),
-                        key=lambda x: (-len(documents_by_type[x]), x)
-                    )
-                    
-                    # Create collapsible section for each file type
-                    for file_type in sorted_file_types:
-                        documents = documents_by_type[file_type]
-                        display_name = file_type_names.get(file_type, f"{file_type.upper()} Files")
-                        
-                        # Create collapsible button for this document type
-                        f.write(f'<button class="collapsible">{display_name} <span class="document-count">{len(documents)}</span></button>')
-                        f.write(f'<div class="document-type-content">')
-                        
-                        # Write all documents of this type
-                        for file_path, metadata in documents:
-                            filename = os.path.basename(file_path)
-                            
-                            f.write(f"<div class='metadata-item'>")
-                            f.write(f"<h3>{filename}</h3>")
-                            f.write("<table>")
-                            f.write(f"<tr><td>File Size</td><td>{metadata['file_size']} bytes</td></tr>")
-                            
-                            if metadata.get('title'):
-                                f.write(f"<tr><td>Title</td><td>{metadata['title']}</td></tr>")
-                            
-                            if metadata.get('subject'):
-                                f.write(f"<tr><td>Subject</td><td>{metadata['subject']}</td></tr>")
-                            
-                            if metadata.get('creation_date'):
-                                f.write(f"<tr><td>Creation Date</td><td>{metadata['creation_date']}</td></tr>")
-                            
-                            if metadata.get('modification_date'):
-                                f.write(f"<tr><td>Modification Date</td><td>{metadata['modification_date']}</td></tr>")
-                            f.write("</table>")
-                            
-                            if metadata.get('authors'):
-                                f.write("<h4>Authors/Users</h4>")
-                                f.write("<ul>")
-                                for author in sorted(metadata['authors']):
-                                    f.write(f"<li>{author}</li>")
-                                f.write("</ul>")
-                            
-                            if metadata.get('software'):
-                                f.write("<h4>Software Used</h4>")
-                                f.write("<ul>")
-                                for sw in sorted(metadata['software']):
-                                    f.write(f"<li>{sw}</li>")
-                                f.write("</ul>")
-                            
-                            if metadata.get('found_emails'):
-                                f.write("<h4>Emails Found in Document</h4>")
-                                f.write("<ul>")
-                                for email in sorted(metadata['found_emails']):
-                                    f.write(f"<li>{email}</li>")
-                                f.write("</ul>")
-                            
-                            if metadata.get('found_urls'):
-                                f.write("<h4>URLs Found in Document</h4>")
-                                f.write("<ul>")
-                                for url in sorted(metadata['found_urls']):
-                                    f.write(f"<li>{url}</li>")
-                                f.write("</ul>")
-                            
-                            if metadata.get('found_paths'):
-                                f.write("<h4>Paths Found in Document</h4>")
-                                f.write("<ul>")
-                                for path in sorted(metadata['found_paths']):
-                                    f.write(f"<li>{path}</li>")
-                                f.write("</ul>")
-                            
-                            # GPS data
-                            if 'gps_data' in metadata and metadata['gps_data']:
-                                f.write("<h4>GPS Coordinates</h4>")
-                                f.write("<table>")
-                                gps_data = metadata['gps_data']
-                                if 'lat' in gps_data:
-                                    f.write(f"<tr><td>Latitude</td><td>{gps_data['lat']}</td></tr>")
-                                if 'lon' in gps_data:
-                                    f.write(f"<tr><td>Longitude</td><td>{gps_data['lon']}</td></tr>")
-                                if 'alt' in gps_data:
-                                    f.write(f"<tr><td>Altitude</td><td>{gps_data['alt']}</td></tr>")
-                                f.write("</table>")
-                            
-                            # Device info
-                            if 'device_info' in metadata and metadata['device_info']:
-                                f.write("<h4>Device Information</h4>")
-                                f.write("<table>")
-                                for key, value in metadata['device_info'].items():
-                                    f.write(f"<tr><td>{key}</td><td>{value}</td></tr>")
-                                f.write("</table>")
-                            
-                            # All Metadata Fields - FULL DETAILED LISTING
-                            f.write("<h4>All Metadata Fields</h4>")
-                            f.write("<table class='metadata-table'>")
-                            f.write("<tr><th class='key-column'>Field</th><th class='value-column'>Value</th></tr>")
-                            
-                            if 'all_metadata' in metadata and metadata['all_metadata']:
-                                # Sort keys for better readability
-                                for key in sorted(metadata['all_metadata'].keys()):
-                                    value = metadata['all_metadata'][key]
-                                    if value is not None:
-                                        # Format the value based on its type
-                                        if isinstance(value, (list, dict)):
-                                            formatted_value = json.dumps(value)
-                                        else:
-                                            formatted_value = str(value)
-                                        f.write(f"<tr><td class='key-column'>{key}</td><td class='value-column'>{formatted_value}</td></tr>")
-                            elif 'exiftool_metadata' in metadata and metadata['exiftool_metadata']:
-                                # Flatten the nested metadata structure for display
-                                flattened = self._flatten_metadata(metadata['exiftool_metadata'])
-                                for key in sorted(flattened.keys()):
-                                    value = flattened[key]
-                                    if value is not None:
-                                        # Format the value based on its type
-                                        if isinstance(value, (list, dict)):
-                                            formatted_value = json.dumps(value)
-                                        else:
-                                            formatted_value = str(value)
-                                        f.write(f"<tr><td class='key-column'>{key}</td><td class='value-column'>{formatted_value}</td></tr>")
-                            else:
-                                f.write("<tr><td colspan='2'>No detailed metadata available</td></tr>")
-                            
-                            f.write("</table>")
-                            f.write("</div>") # End of metadata item
-                        
-                        f.write("</div>") # End of collapsible content
-                else:
-                    f.write("<p>No document metadata found.</p>")
-                
-                f.write("</div>") # End of section
-                
-                # Footer
+                self._generate_document_section(f, documents_by_type)
+
                 f.write("""
-                <div class="footer">
-                    <p>Report generated by Sidikjari - Metadata Extraction Tool</p>
-                    <p>Red Cell Security, LLC - www.redcellsecurity.org</p>
-                </div>
-            </div>
-        </body>
-        </html>""")
-        except Exception as e:
-            logger.error(f"Error generating HTML report: {str(e)}")
-            # Print traceback for debugging
-            import traceback
-            logger.error(traceback.format_exc())
+        <div class="footer">
+            <p>Report generated by Sidikjari - Metadata Extraction Tool</p>
+            <p>Red Cell Security, LLC - www.redcellsecurity.org</p>
+        </div>
+    </div>
+</body>
+</html>""")
+            os.replace(temp_path, report_path)
+            return True
+        except Exception:
+            logger.exception("Error generating HTML report")
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+            return False
+
+    def _generate_findings_summary(self, f):
+        """Consolidated list of everything discovered across all documents."""
+        if not any((self.users, self.emails, self.software, self.paths, self.internal_domains, self.ip_addresses)):
+            return
+        f.write("<div class='section'><h2>DISCOVERED INFORMATION</h2>")
+        for heading, items in (("Users / Authors", self.users),
+                               ("Email Addresses", self.emails),
+                               ("Software", self.software),
+                               ("File Paths", self.paths),
+                               ("Domains", self.internal_domains),
+                               ("IP Addresses", self.ip_addresses)):
+            if items:
+                f.write(f'<button class="collapsible">{esc(heading)} <span class="document-count">{len(items)}</span></button>')
+                f.write('<div class="document-type-content"><ul>')
+                for item in sorted(items, key=lambda v: str(v).lower()):
+                    extra = ""
+                    if heading == "Domains":
+                        ips = (self.domain_data.get(item) or {}).get('ips') if self.domain_data else None
+                        if ips:
+                            extra = f" &rarr; {esc(', '.join(sorted(ips)))}"
+                    f.write(f"<li>{esc(item)}{extra}</li>")
+                f.write("</ul></div>")
+        f.write("</div>")
+
+    def _generate_domain_section(self, f, target_domain, domain_info):
+        f.write("<div class='section'>")
+        f.write("<h2>DOMAIN INFORMATION</h2>")
+        f.write(f"<p><strong>Domain:</strong> {esc(target_domain)}</p>")
+        if not domain_info:
+            f.write("<p>No WHOIS information could be retrieved for this domain.</p></div>")
+            if self.target_url:
+                self._generate_ssl_certificate_section(f, self.target_url, None)
+            return
+        if domain_info.get('is_ip'):
+            f.write("<p>Target is an IP address; WHOIS and DNS domain lookups were skipped.</p></div>")
+            if self.target_url:
+                self._generate_ssl_certificate_section(f, self.target_url, domain_info)
+            ip = domain_info['ip_addresses'][0]
+            ip_data = self.ip_info.get(ip)
+            if ip_data:
+                f.write(f"<div class='section'><h2>IP ADDRESS INFORMATION</h2><h3>{esc(ip)}</h3>")
+                self._write_kv_rows(f, [(k, v) for k, v in (('IP CIDR', ip_data.get('cidr')), ('Origin AS', ip_data.get('asn')),
+                                        ('Organization', ip_data.get('organization')), ('Country', ip_data.get('country')),
+                                        ('Reverse DNS', ip_data.get('reverse_dns'))) if v] or [('Details', 'None available')])
+                f.write("</div>")
+            return
+
+        contact_fields = [('name', 'Name'), ('organization', 'Organization'), ('email', 'Email'),
+                          ('phone', 'Phone'), ('fax', 'Fax'), ('street', 'Street'), ('city', 'City'),
+                          ('state', 'State/Province'), ('postal_code', 'Postal Code'), ('country', 'Country')]
+        for contact_type, heading in (('registrant', 'Registrant'), ('admin', 'Admin'), ('tech', 'Tech')):
+            f.write(f"<h3>{heading} Information</h3>")
+            contact = domain_info.get(contact_type) or {}
+            rows = [(label, contact.get(field)) for field, label in contact_fields if contact.get(field)]
+            if rows:
+                self._write_kv_rows(f, rows)
+            else:
+                f.write(f"<table><tr><td colspan='2'>No {heading.lower()} information available</td></tr></table>")
+
+        f.write("<h3>Domain Details</h3>")
+        rows = [(label, domain_info.get(key)) for key, label in (
+            ('registrar', 'Registrar'), ('creation_date', 'Creation Date'),
+            ('update_date', 'Updated Date'), ('expiration_date', 'Expiration Date')) if domain_info.get(key)]
+        if rows:
+            self._write_kv_rows(f, rows)
+        else:
+            f.write("<table><tr><td colspan='2'>No domain details available</td></tr></table>")
+
+        self._write_list(f, "Domain Status", domain_info.get('domain_status'))
+        self._write_list(f, "Name Servers", domain_info.get('name_servers'))
+        self._write_list(f, "MX Records", domain_info.get('mx_records'))
+        f.write("</div>")
+
+        if self.target_url:
+            self._generate_ssl_certificate_section(f, self.target_url, domain_info)
+
+        if domain_info.get('ip_addresses'):
+            f.write("<div class='section'><h2>IP ADDRESS INFORMATION</h2>")
+            for ip in domain_info['ip_addresses']:
+                f.write(f"<h3>{esc(target_domain)} &rarr; {esc(ip)}</h3>")
+                ip_data = self.ip_info.get(ip)
+                if not ip_data:
+                    f.write("<table><tr><td colspan='2'>No detailed IP information available</td></tr></table>")
+                    continue
+                asn = ip_data.get('asn')
+                if asn and ip_data.get('organization'):
+                    asn = f"{asn} ({ip_data['organization']})"
+                rows = [(label, value) for label, value in (
+                    ('IP CIDR', ip_data.get('cidr')), ('Origin AS', asn),
+                    ('Country', ip_data.get('country')), ('Reverse DNS', ip_data.get('reverse_dns'))) if value]
+                self._write_kv_rows(f, rows or [('Details', 'None available')])
+            f.write("</div>")
+
+    def _generate_document_section(self, f, documents_by_type):
+        f.write("<div class='section'>")
+        f.write("<h2>DOCUMENT METADATA INFORMATION</h2>")
+        if not self.document_metadata:
+            f.write("<p>No document metadata found.</p></div>")
+            return
+
+        file_type_names = {
+            'pdf': 'PDF Documents', 'docx': 'Word Documents', 'xlsx': 'Excel Spreadsheets',
+            'pptx': 'PowerPoint Presentations', 'jpg': 'JPEG Images', 'jpeg': 'JPEG Images',
+            'png': 'PNG Images', 'gif': 'GIF Images', 'csv': 'CSV Files'
+        }
+        for file_type in sorted(documents_by_type, key=lambda x: (-len(documents_by_type[x]), x)):
+            documents = sorted(documents_by_type[file_type], key=lambda item: item[1]['filename'].lower())
+            display_name = file_type_names.get(file_type, f"{file_type.upper()} Files")
+            f.write(f'<button class="collapsible">{esc(display_name)} <span class="document-count">{len(documents)}</span></button>')
+            f.write('<div class="document-type-content">')
+
+            for file_path, metadata in documents:
+                f.write("<div class='metadata-item'>")
+                f.write(f"<h3>{esc(metadata['filename'])}</h3>")
+                rows = []
+                if metadata.get('source_url'):
+                    url = metadata['source_url']
+                    f.write(f"<p>Source: <a href='{safe_href(url)}' target='_blank' rel='noopener noreferrer'>{esc(url)}</a></p>")
+                rows.append(('File Size', f"{metadata['file_size']} bytes"))
+                for key, label in (('title', 'Title'), ('subject', 'Subject'), ('company', 'Company'),
+                                   ('creation_date', 'Creation Date'), ('modification_date', 'Modification Date'),
+                                   ('server_last_modified', 'Server Last-Modified')):
+                    if metadata.get(key):
+                        rows.append((label, metadata[key]))
+                self._write_kv_rows(f, rows)
+
+                self._write_list(f, "Authors/Users", metadata.get('authors'))
+                self._write_list(f, "Software Used", metadata.get('software'))
+                self._write_list(f, "Emails Found in Document", metadata.get('found_emails'))
+                self._write_list(f, "URLs Found in Document", metadata.get('found_urls'))
+                self._write_list(f, "Domains Found in Document", metadata.get('found_hostnames'))
+                self._write_list(f, "Paths Found in Document", metadata.get('found_paths'))
+                self._write_list(f, "IP Addresses Found in Document", metadata.get('found_ip_addresses'))
+
+                gps_data = metadata.get('gps_data')
+                if gps_data:
+                    f.write("<h4>GPS Coordinates</h4>")
+                    self._write_kv_rows(f, [(label, gps_data[key]) for key, label in
+                                            (('lat', 'Latitude'), ('lon', 'Longitude'), ('alt', 'Altitude'))
+                                            if key in gps_data])
+
+                if metadata.get('device_info'):
+                    f.write("<h4>Device Information</h4>")
+                    self._write_kv_rows(f, list(metadata['device_info'].items()))
+
+                f.write("<h4>All Metadata Fields</h4>")
+                all_md = metadata.get('all_metadata') or {}
+                rows = [(key, all_md[key]) for key in sorted(all_md) if all_md[key] is not None]
+                if rows:
+                    self._write_kv_rows(f, rows, table_class='metadata-table')
+                else:
+                    f.write("<table><tr><td colspan='2'>No detailed metadata available</td></tr></table>")
+                f.write("</div>")
+            f.write("</div>")
+        f.write("</div>")
 
     def _get_ssl_certificate_info(self, target_url):
-        """Get SSL certificate information for a domain"""
-        try:
-            # Ensure target URL has a scheme
-            if not target_url.startswith(('http://', 'https://')):
-                target_url = f'https://{target_url}'
-            
-            parsed_url = urlparse(target_url)
-            hostname = parsed_url.netloc
-            
-            # Remove port if present
-            if ':' in hostname:
-                hostname = hostname.split(':')[0]
-            
-            logger.info(f"Getting SSL certificate information for {hostname}")
-            
-            # Create a connection to get the certificate
-            import ssl
-            import socket
-            import datetime
-            
-            context = ssl.create_default_context()
-            with socket.create_connection((hostname, 443)) as sock:
-                with context.wrap_socket(sock, server_hostname=hostname) as ssock:
-                    cert = ssock.getpeercert()
-            
-            # Process certificate information
-            cert_info = {
-                'subject': dict(x[0] for x in cert['subject']),
-                'issuer': dict(x[0] for x in cert['issuer']),
-                'version': cert['version'],
-                'serialNumber': cert.get('serialNumber', 'N/A'),
-                'notBefore': cert['notBefore'],
-                'notAfter': cert['notAfter'],
-                'subjectAltName': cert.get('subjectAltName', []),
-                'OCSP': cert.get('OCSP', 'N/A'),
-                'caIssuers': cert.get('caIssuers', 'N/A'),
-                'crlDistributionPoints': cert.get('crlDistributionPoints', 'N/A')
-            }
-            
-            # Format subject and issuer info
-            cert_info['subject_str'] = ', '.join(f"{k}={v}" for k, v in cert_info['subject'].items())
-            cert_info['issuer_str'] = ', '.join(f"{k}={v}" for k, v in cert_info['issuer'].items())
-            
-            # Format dates
-            def parse_cert_date(date_str):
-                return datetime.datetime.strptime(date_str, '%b %d %H:%M:%S %Y %Z')
-            
-            not_before = parse_cert_date(cert_info['notBefore'])
-            not_after = parse_cert_date(cert_info['notAfter'])
-            cert_info['valid_from'] = not_before.strftime('%Y-%m-%d %H:%M:%S')
-            cert_info['valid_until'] = not_after.strftime('%Y-%m-%d %H:%M:%S')
-            
-            # Calculate validity period
-            now = datetime.datetime.now()
-            cert_info['is_valid'] = now >= not_before and now <= not_after
-            cert_info['days_remaining'] = (not_after - now).days
-            
-            # Extract alternative names
-            cert_info['alt_names'] = []
-            for type_name, value in cert_info['subjectAltName']:
-                if type_name == 'DNS':
-                    cert_info['alt_names'].append(value)
-            
-            # Get certificate algorithm information
-            if hasattr(ssock, 'cipher'):
-                cipher = ssock.cipher()
-                if cipher:
-                    cert_info['cipher'] = cipher[0]
-                    cert_info['protocol'] = cipher[1]
-                    cert_info['secret_bits'] = cipher[2]
-            
-            # Check for certificate extensions
-            cert_info['extensions'] = {}
-            for oid, value in cert.get('extensions', []):
-                cert_info['extensions'][oid] = value
-            
-            # Evaluate certificate strength
-            # Initialize as secure, downgrade based on findings
-            cert_info['security_assessment'] = 'Strong'
-            cert_info['security_issues'] = []
-            
-            # Check expiration
-            if cert_info['days_remaining'] < 30:
-                cert_info['security_assessment'] = 'Warning'
-                cert_info['security_issues'].append(f'Certificate expires soon ({cert_info["days_remaining"]} days remaining)')
-            
-            # Check if certificate is self-signed
-            if cert_info['subject_str'] == cert_info['issuer_str']:
-                cert_info['security_assessment'] = 'Weak'
-                cert_info['security_issues'].append('Self-signed certificate')
-            
-            # Check for weak ciphers or protocols
-            weak_protocols = ['SSLv2', 'SSLv3', 'TLSv1', 'TLSv1.1']
-            if 'protocol' in cert_info and any(wp in cert_info['protocol'] for wp in weak_protocols):
-                cert_info['security_assessment'] = 'Weak'
-                cert_info['security_issues'].append(f'Weak protocol: {cert_info["protocol"]}')
-            
-            logger.info(f"Successfully retrieved SSL certificate information for {hostname}")
-            return cert_info
-        
-        except Exception as e:
-            logger.error(f"Error retrieving SSL certificate for {target_url}: {str(e)}")
-            # Print traceback for debugging
-            import traceback
-            logger.error(traceback.format_exc())
+        """Get TLS certificate details. Falls back to an unverified handshake so that
+        self-signed, expired and mismatched certificates are still reported."""
+        parsed_url = urlparse(target_url if '://' in target_url else f'https://{target_url}')
+        hostname = parsed_url.hostname
+        if not hostname:
             return None
+        # An explicit port only applies to https:// targets; for http:// check 443 on the same host
+        port = parsed_url.port if parsed_url.scheme == 'https' and parsed_url.port else 443
+        logger.info(f"Getting SSL certificate information for {hostname}:{port}")
+
+        def handshake(verify):
+            context = ssl.create_default_context()
+            if not verify:
+                context.check_hostname = False
+                context.verify_mode = ssl.CERT_NONE
+            with socket.create_connection((hostname, port), timeout=self.timeout) as sock:
+                with context.wrap_socket(sock, server_hostname=hostname) as ssock:
+                    return ssock.getpeercert(binary_form=True), ssock.cipher(), ssock.version()
+
+        verification_error = None
+        try:
+            der, cipher, protocol = handshake(True)
+        except ssl.SSLCertVerificationError as e:
+            verification_error = e.verify_message or str(e)
+            try:
+                der, cipher, protocol = handshake(False)
+            except (OSError, ssl.SSLError) as e2:
+                logger.warning(f"No TLS certificate retrieved from {hostname}:{port}: {e2}")
+                return None
+        except (OSError, ssl.SSLError) as e:
+            logger.warning(f"No TLS certificate retrieved from {hostname}:{port}: {e}")
+            return None
+
+        try:
+            from cryptography import x509
+            from cryptography.x509.oid import ExtensionOID
+            from cryptography.hazmat.primitives import hashes
+            cert = x509.load_der_x509_certificate(der)
+        except Exception as e:
+            logger.error(f"Could not parse certificate for {hostname}: {e}")
+            return None
+
+        def name_dict(name):
+            out = {}
+            for attr in name:
+                key = attr.oid._name if attr.oid._name != 'Unknown OID' else attr.oid.dotted_string
+                out[key] = attr.value
+            return out
+
+        not_before = cert.not_valid_before_utc
+        not_after = cert.not_valid_after_utc
+        now = datetime.now(timezone.utc)
+
+        cert_info = {
+            'subject': name_dict(cert.subject),
+            'issuer': name_dict(cert.issuer),
+            'version': cert.version.name,
+            'serialNumber': format(cert.serial_number, 'X'),
+            'signatureAlgorithm': cert.signature_algorithm_oid._name,
+            'sha256Fingerprint': cert.fingerprint(hashes.SHA256()).hex(':').upper(),
+            'valid_from': not_before.strftime('%Y-%m-%d %H:%M:%S UTC'),
+            'valid_until': not_after.strftime('%Y-%m-%d %H:%M:%S UTC'),
+            'is_valid': not_before <= now <= not_after,
+            'days_remaining': (not_after - now).days,
+            'alt_names': [],
+            'verification_error': verification_error,
+        }
+        cert_info['subject_str'] = ', '.join(f"{k}={v}" for k, v in cert_info['subject'].items())
+        cert_info['issuer_str'] = ', '.join(f"{k}={v}" for k, v in cert_info['issuer'].items())
+
+        try:
+            public_key = cert.public_key()
+            cert_info['publicKey'] = f"{type(public_key).__name__.replace('_', '')} {getattr(public_key, 'key_size', '')}".strip()
+            key_size = getattr(public_key, 'key_size', None)
+        except Exception:
+            key_size = None
+
+        try:
+            san = cert.extensions.get_extension_for_oid(ExtensionOID.SUBJECT_ALTERNATIVE_NAME).value
+            cert_info['alt_names'] = san.get_values_for_type(x509.DNSName)
+        except x509.ExtensionNotFound:
+            pass
+
+        if cipher:
+            cert_info['cipher'] = cipher[0]
+            cert_info['secret_bits'] = cipher[2]
+        cert_info['protocol'] = protocol or (cipher[1] if cipher else None)
+
+        issues = []
+        assessment = 'Strong'
+        if verification_error:
+            issues.append(f'Certificate verification failed: {verification_error}')
+            assessment = 'Weak'
+        if not cert_info['is_valid']:
+            issues.append('Certificate is outside its validity period')
+            assessment = 'Weak'
+        elif cert_info['days_remaining'] < 30:
+            issues.append(f"Certificate expires soon ({cert_info['days_remaining']} days remaining)")
+            if assessment == 'Strong':
+                assessment = 'Warning'
+        if cert.subject == cert.issuer:
+            issues.append('Self-signed certificate')
+            assessment = 'Weak'
+        if cert_info['protocol'] in ('SSLv2', 'SSLv3', 'TLSv1', 'TLSv1.1'):
+            issues.append(f"Weak protocol: {cert_info['protocol']}")
+            assessment = 'Weak'
+        if 'sha1' in (cert_info['signatureAlgorithm'] or '').lower() or 'md5' in (cert_info['signatureAlgorithm'] or '').lower():
+            issues.append(f"Weak signature algorithm: {cert_info['signatureAlgorithm']}")
+            assessment = 'Weak'
+        if key_size and 'RSA' in cert_info.get('publicKey', '') and key_size < 2048:
+            issues.append(f'Weak RSA key size: {key_size} bits')
+            assessment = 'Weak'
+        cert_info['security_assessment'] = assessment
+        cert_info['security_issues'] = issues
+
+        logger.info(f"Retrieved SSL certificate information for {hostname}")
+        return cert_info
 
     def _generate_ssl_certificate_section(self, f, target_url, domain_info):
         """Generate a section with SSL certificate information in the HTML report"""
-        try:
-            # Get SSL certificate information
-            cert_info = self._get_ssl_certificate_info(target_url)
-            
-            if not cert_info:
-                return
-            
-            # Create SSL certificate section
-            f.write("<div class='section'>")
-            f.write("<h2>SSL CERTIFICATE INFORMATION</h2>")
-            
-            # Security assessment badge
-            security_color = {
-                'Strong': '#48BB78',  # Green
-                'Warning': '#ECC94B',  # Yellow
-                'Weak': '#F56565'     # Red
-            }
-            
-            f.write(f"""
+        cert_info = self._get_ssl_certificate_info(target_url)
+        if not cert_info:
+            return
+
+        security_color = {'Strong': '#48BB78', 'Warning': '#ECC94B', 'Weak': '#F56565'}
+        f.write("<div class='section'><h2>SSL CERTIFICATE INFORMATION</h2>")
+        f.write(f"""
             <div style="margin-bottom: 20px;">
-                <div style="display: inline-block; padding: 8px 16px; background-color: {security_color.get(cert_info['security_assessment'], '#718096')}; 
+                <div style="display: inline-block; padding: 8px 16px; background-color: {security_color.get(cert_info['security_assessment'], '#718096')};
                      color: white; border-radius: 20px; font-weight: bold;">
-                    Certificate Security: {cert_info['security_assessment']}
+                    Certificate Security: {esc(cert_info['security_assessment'])}
                 </div>
             </div>
             """)
-            
-            # Certificate summary
-            f.write("<table>")
-            f.write(f"<tr><td width='180'><strong>Common Name</strong></td><td>{cert_info['subject'].get('commonName', 'N/A')}</td></tr>")
-            f.write(f"<tr><td><strong>Issuer</strong></td><td>{cert_info['issuer'].get('organizationName', 'N/A')} {cert_info['issuer'].get('commonName', '')}</td></tr>")
-            f.write(f"<tr><td><strong>Valid From</strong></td><td>{cert_info['valid_from']}</td></tr>")
-            f.write(f"<tr><td><strong>Valid Until</strong></td><td>{cert_info['valid_until']} ({cert_info['days_remaining']} days remaining)</td></tr>")
-            
-            # Display protocol and cipher if available
-            if 'protocol' in cert_info:
-                f.write(f"<tr><td><strong>Protocol</strong></td><td>{cert_info['protocol']}</td></tr>")
-            
-            if 'cipher' in cert_info:
-                f.write(f"<tr><td><strong>Cipher</strong></td><td>{cert_info['cipher']}</td></tr>")
-            
-            f.write("</table>")
-            
-            # Security issues if any
-            if cert_info['security_issues']:
-                f.write("<h3>Security Issues</h3>")
-                f.write("<ul>")
-                for issue in cert_info['security_issues']:
-                    f.write(f"<li>{issue}</li>")
-                f.write("</ul>")
-            
-            # Alternative names (SAN)
-            if cert_info['alt_names']:
-                f.write("<h3>Subject Alternative Names</h3>")
-                f.write("<div style='max-height: 200px; overflow-y: auto; margin-bottom: 20px; padding: 10px; background-color: #f9f9f9; border-radius: 5px;'>")
-                
-                # Display in columns for better readability if many names
-                if len(cert_info['alt_names']) > 5:
-                    f.write("<div style='column-count: 2; column-gap: 20px;'>")
-                else:
-                    f.write("<div>")
-                
-                for name in cert_info['alt_names']:
-                    f.write(f"<div style='margin-bottom: 5px;'>{name}</div>")
-                
-                f.write("</div></div>")
-            
-            # Certificate details (collapsible)
-            f.write("""
-            <button class="collapsible">View Full Certificate Details</button>
-            <div class="document-type-content">
-                <table class="metadata-table">
-                    <tr><th class="key-column">Field</th><th class="value-column">Value</th></tr>
-            """)
-            
-            # Display all certificate fields
-            flattened_cert = self._flatten_metadata(cert_info)
-            for key in sorted(flattened_cert.keys()):
-                if key not in ['security_issues', 'alt_names']:  # Skip arrays already displayed
-                    value = flattened_cert[key]
-                    if value is not None:
-                        # Format the value based on its type
-                        if isinstance(value, (list, dict)):
-                            formatted_value = json.dumps(value)
-                        else:
-                            formatted_value = str(value)
-                        f.write(f"<tr><td class='key-column'>{key}</td><td class='value-column'>{formatted_value}</td></tr>")
-            
-            f.write("</table></div>")
-            
-            f.write("</div>")  # End of section
-            
-        except Exception as e:
-            logger.error(f"Error generating SSL certificate section: {str(e)}")
-            # Print traceback for debugging
-            import traceback
-            logger.error(traceback.format_exc())
+
+        issuer = f"{cert_info['issuer'].get('organizationName', 'N/A')} {cert_info['issuer'].get('commonName', '')}".strip()
+        rows = [('Common Name', cert_info['subject'].get('commonName', 'N/A')),
+                ('Issuer', issuer),
+                ('Valid From', cert_info['valid_from']),
+                ('Valid Until', f"{cert_info['valid_until']} ({cert_info['days_remaining']} days remaining)")]
+        for key, label in (('protocol', 'Protocol'), ('cipher', 'Cipher'), ('publicKey', 'Public Key'),
+                           ('signatureAlgorithm', 'Signature Algorithm')):
+            if cert_info.get(key):
+                rows.append((label, cert_info[key]))
+        self._write_kv_rows(f, rows)
+
+        if cert_info['security_issues']:
+            f.write("<h3>Security Issues</h3>")
+            self._write_list(f, "", cert_info['security_issues'])
+
+        if cert_info['alt_names']:
+            f.write("<h3>Subject Alternative Names</h3>")
+            f.write("<div style='max-height: 200px; overflow-y: auto; margin-bottom: 20px; padding: 10px; background-color: #f9f9f9; border-radius: 5px;'>")
+            f.write("<div style='column-count: 2; column-gap: 20px;'>" if len(cert_info['alt_names']) > 5 else "<div>")
+            for name in cert_info['alt_names']:
+                f.write(f"<div style='margin-bottom: 5px;'>{esc(name)}</div>")
+            f.write("</div></div>")
+
+        f.write('<button class="collapsible">View Full Certificate Details</button><div class="document-type-content">')
+        flattened = self._flatten_metadata(cert_info)
+        rows = [(key, flattened[key]) for key in sorted(flattened)
+                if key not in ('security_issues', 'alt_names') and flattened[key] is not None]
+        self._write_kv_rows(f, rows, table_class='metadata-table')
+        f.write("</div></div>")
 
     def _capture_website_screenshot(self, target_url):
-        """Capture a screenshot of the target website's landing page using headless Chrome"""
-        try:
-            # Create a directory for screenshots if it doesn't exist
-            screenshots_dir = os.path.join(self.output_dir, "screenshots")
-            os.makedirs(screenshots_dir, exist_ok=True)
+        """Capture a screenshot of the target website's landing page"""
+        screenshots_dir = os.path.join(self.output_dir, "screenshots")
+        host = sanitize_filename(urlparse(target_url).netloc or "website")
+        screenshot_path = os.path.join(screenshots_dir, f"{host}_screenshot.png")
+        logger.info(f"Capturing screenshot of {target_url} with headless Chrome")
+        return self._screenshot(target_url, screenshot_path, window=(1920, 1080))
 
-            # Generate a filename for the screenshot
-            domain = urlparse(target_url).netloc
-            if not domain:
-                domain = "website"
-            screenshot_path = os.path.join(screenshots_dir, f"{domain}_screenshot.png")
-
-            logger.info(f"Capturing screenshot of {target_url} using headless Chrome")
-
-            try:
-                from selenium import webdriver
-                from selenium.webdriver.chrome.options import Options
-                from selenium.webdriver.chrome.service import Service
-                from selenium.webdriver.support.ui import WebDriverWait
-                from selenium.webdriver.support import expected_conditions as EC
-                from selenium.common.exceptions import TimeoutException, WebDriverException
-
-                # Try to use webdriver_manager if available
-                try:
-                    from webdriver_manager.chrome import ChromeDriverManager
-                    service = Service(ChromeDriverManager().install())
-                except ImportError:
-                    service = Service()  # Use system chromedriver
-
-                # Configure Chrome options
-                chrome_options = Options()
-                chrome_options.add_argument("--headless=new")
-                chrome_options.add_argument("--no-sandbox")
-                chrome_options.add_argument("--disable-dev-shm-usage")
-                chrome_options.add_argument("--disable-gpu")
-                chrome_options.add_argument("--window-size=1920,1080")
-                chrome_options.add_argument("--ignore-certificate-errors")
-                chrome_options.add_argument("--disable-extensions")
-                chrome_options.add_argument("--disable-popup-blocking")
-                chrome_options.add_argument(f"--user-agent={self.user_agent}")
-
-                # Initialize the driver
-                driver = webdriver.Chrome(service=service, options=chrome_options)
-                driver.set_page_load_timeout(30)
-
-                try:
-                    # Navigate to the page
-                    driver.get(target_url)
-
-                    # Wait for page to load
-                    time.sleep(3)
-
-                    # Scroll to trigger lazy-loaded content
-                    driver.execute_script("window.scrollTo(0, document.body.scrollHeight/4);")
-                    time.sleep(1)
-                    driver.execute_script("window.scrollTo(0, 0);")
-                    time.sleep(1)
-
-                    # Take screenshot
-                    driver.save_screenshot(screenshot_path)
-
-                    if os.path.exists(screenshot_path) and os.path.getsize(screenshot_path) > 0:
-                        logger.info(f"Screenshot saved to {screenshot_path}")
-                        return screenshot_path
-                    else:
-                        logger.warning("Screenshot file is empty or does not exist")
-                        return None
-
-                finally:
-                    driver.quit()
-
-            except ImportError:
-                logger.error("Selenium not installed. Install with: pip install selenium webdriver-manager")
-                return None
-            except WebDriverException as e:
-                logger.error(f"WebDriver error: {str(e)}")
-                return None
-
-        except Exception as e:
-            logger.error(f"Error in screenshot function: {str(e)}")
-            import traceback
-            logger.error(traceback.format_exc())
-            return None
-        
     def _generate_screenshot_section(self, f, target_url):
         """Generate a section with a screenshot of the website"""
-        # Check if we already have a screenshot
-        screenshots_dir = os.path.join(self.output_dir, "screenshots")
-        domain = urlparse(target_url).netloc
-        if not domain:
-            domain = "website"
-        screenshot_path = os.path.join(screenshots_dir, f"{domain}_screenshot.png")
-        
-        # Take screenshot if we don't have one yet
-        if not os.path.exists(screenshot_path):
-            screenshot_path = self._capture_website_screenshot(target_url)
-        
-        # If we have a screenshot, display it
-        if screenshot_path and os.path.exists(screenshot_path):
-            # Get the relative path for HTML embedding
-            rel_path = os.path.relpath(screenshot_path, self.output_dir)
-            
-            # Create screenshot section
-            f.write("<div class='section'>")
-            f.write("<h2>WEBSITE SCREENSHOT</h2>")
-            
-            # Add timestamp - import datetime properly to avoid the previous error
-            from datetime import datetime  # Make sure datetime is imported here
-            capture_time = datetime.fromtimestamp(os.path.getmtime(screenshot_path))
-            f.write(f"<p>Screenshot captured on: {capture_time.strftime('%Y-%m-%d %H:%M:%S')}</p>")
-            
-            # Display the screenshot with responsive sizing
-            f.write(f"""
+        screenshot_path = self._capture_website_screenshot(target_url)
+        if not screenshot_path or not os.path.exists(screenshot_path):
+            return
+        src = rel_url(screenshot_path, self.output_dir)
+        capture_time = datetime.fromtimestamp(os.path.getmtime(screenshot_path))
+        f.write("<div class='section'><h2>WEBSITE SCREENSHOT</h2>")
+        f.write(f"<p>Screenshot captured on: {esc(capture_time.strftime('%Y-%m-%d %H:%M:%S'))}</p>")
+        f.write(f"""
             <div style="text-align: center; margin: 20px 0;">
-                <img src="{rel_path}" alt="Website Screenshot" style="max-width: 100%; border: 1px solid #ddd; border-radius: 5px; box-shadow: 0 2px 5px rgba(0,0,0,0.1);" />
+                <img src="{src}" alt="Website Screenshot" style="max-width: 100%; border: 1px solid #ddd; border-radius: 5px; box-shadow: 0 2px 5px rgba(0,0,0,0.1);" />
             </div>
-            """)
-            
-            # Add a link to open the full-size screenshot
-            f.write(f"""
             <div style="text-align: center; margin-bottom: 20px;">
-                <a href="{rel_path}" target="_blank" style="display: inline-block; padding: 8px 16px; background-color: #3498db; color: white; text-decoration: none; border-radius: 4px;">
+                <a href="{src}" target="_blank" rel="noopener noreferrer" style="display: inline-block; padding: 8px 16px; background-color: #3498db; color: white; text-decoration: none; border-radius: 4px;">
                     View Full Size Screenshot
                 </a>
             </div>
-            """)
-            
-            f.write("</div>")  # End of section
+            </div>""")
 
     def _generate_gps_map_section(self, f):
-        """Generate an interactive map section for documents with GPS coordinates"""
-        # Collect GPS coordinates from all documents
+        """Interactive map of documents carrying GPS coordinates (Leaflet inlined)."""
         gps_locations = []
         for file_path, metadata in self.document_metadata.items():
-            if 'gps_data' in metadata and metadata['gps_data']:
-                gps_data = metadata['gps_data']
-                if 'lat' in gps_data and 'lon' in gps_data:
-                    try:
-                        # Convert GPS coords to float if they're not already
-                        lat = float(gps_data['lat']) if isinstance(gps_data['lat'], str) else gps_data['lat']
-                        lon = float(gps_data['lon']) if isinstance(gps_data['lon'], str) else gps_data['lon']
-                        
-                        # Add to locations list with document info
-                        gps_locations.append({
-                            'lat': lat,
-                            'lon': lon,
-                            'filename': os.path.basename(file_path),
-                            'filetype': metadata['file_type'],
-                            'file_path': file_path
-                        })
-                    except (ValueError, TypeError):
-                        logger.warning(f"Invalid GPS coordinates in {file_path}: {gps_data}")
-        
-        # Only generate map if we have locations
+            gps = metadata.get('gps_data') or {}
+            lat, lon = gps.get('lat'), gps.get('lon')
+            if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+                gps_locations.append({'lat': float(lat), 'lon': float(lon),
+                                      'name': metadata['filename'], 'type': metadata['file_type']})
         if not gps_locations:
             return
-        
-        # Write map section
-        f.write("<div class='section'>")
-        f.write("<h2>GPS COORDINATE MAP</h2>")
-        
-        # Table of GPS coordinates
-        f.write("<table>")
-        f.write("<tr><th>File</th><th>Type</th><th>Latitude</th><th>Longitude</th></tr>")
-        
+
+        f.write("<div class='section'><h2>GPS COORDINATE MAP</h2>")
+        f.write("<table><tr><th>File</th><th>Type</th><th>Latitude</th><th>Longitude</th></tr>")
         for loc in gps_locations:
-            f.write(f"<tr data-lat='{loc['lat']}' data-lon='{loc['lon']}' class='location-row' style='cursor:pointer;'>")
-            f.write(f"<td>{loc['filename']}</td>")
-            f.write(f"<td>{loc['filetype']}</td>")
-            f.write(f"<td>{loc['lat']}</td>")
-            f.write(f"<td>{loc['lon']}</td>")
-            f.write("</tr>")
-        
+            f.write(f"<tr data-lat='{loc['lat']}' data-lon='{loc['lon']}' class='location-row' style='cursor:pointer;'>"
+                    f"<td>{esc(loc['name'])}</td><td>{esc(loc['type'])}</td>"
+                    f"<td>{loc['lat']}</td><td>{loc['lon']}</td></tr>")
         f.write("</table>")
-        
-        # Map container
+
+        if not self.map_tiles:
+            f.write("<p><em>Map tiles disabled (--no-map-tiles); markers are drawn on a blank canvas.</em></p>")
         f.write("<div id='map' style='height: 500px; margin-top: 20px;'></div>")
-        
-        # Leaflet.js library and custom script
+        f.write("<style>" + read_asset("vendor", "leaflet", "leaflet.css") + "</style>")
+        f.write("<script>" + read_asset("vendor", "leaflet", "leaflet.js") + "</script>")
+        icon_uri = asset_data_uri("vendor", "leaflet", "images", "marker-icon.png")
+        icon2x_uri = asset_data_uri("vendor", "leaflet", "images", "marker-icon-2x.png")
+        shadow_uri = asset_data_uri("vendor", "leaflet", "images", "marker-shadow.png")
+        f.write("<script>\ndocument.addEventListener('DOMContentLoaded', function() {\n")
+        f.write(f"    const locations = {json_for_script(gps_locations)};\n")
+        f.write(f"    const useTiles = {json_for_script(bool(self.map_tiles))};\n")
+        f.write(f"    const icon = L.icon({json_for_script({'iconUrl': icon_uri, 'iconRetinaUrl': icon2x_uri, 'shadowUrl': shadow_uri, 'iconSize': [25, 41], 'iconAnchor': [12, 41], 'popupAnchor': [1, -34], 'shadowSize': [41, 41]})});\n")
         f.write("""
-        <link rel="stylesheet" href="https://unpkg.com/leaflet@1.7.1/dist/leaflet.css" />
-        <script src="https://unpkg.com/leaflet@1.7.1/dist/leaflet.js"></script>
-        <script>
-            document.addEventListener('DOMContentLoaded', function() {
-                // Initialize map
-                var map = L.map('map');
-                
-                // Add OpenStreetMap tile layer
-                L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-                    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-                }).addTo(map);
-                
-                // Define location data
-                var locations = [
-        """)
-        
-        # Add location data as JavaScript array
-        for loc in gps_locations:
-            f.write(f"""                {{
-                        lat: {loc['lat']},
-                        lon: {loc['lon']},
-                        name: "{loc['filename']}",
-                        type: "{loc['filetype']}"
-                    }},
-        """)
-        
-        f.write("""            ];
-                
-                // Create markers for each location
-                var markers = [];
-                locations.forEach(function(loc) {
-                    var marker = L.marker([loc.lat, loc.lon])
-                        .addTo(map)
-                        .bindPopup("<b>" + loc.name + "</b><br>Type: " + loc.type + "<br>Coordinates: " + loc.lat + ", " + loc.lon);
-                    markers.push(marker);
-                });
-                
-                // Set view to fit all markers
-                if (markers.length > 0) {
-                    var group = new L.featureGroup(markers);
-                    map.fitBounds(group.getBounds().pad(0.1));
-                } else {
-                    map.setView([0, 0], 2); // Default view if no markers
-                }
-                
-                // Add click handler for table rows
-                document.querySelectorAll('.location-row').forEach(function(row) {
-                    row.addEventListener('click', function() {
-                        var lat = parseFloat(this.getAttribute('data-lat'));
-                        var lon = parseFloat(this.getAttribute('data-lon'));
-                        map.setView([lat, lon], 15);
-                        
-                        // Find and open the corresponding marker popup
-                        markers.forEach(function(marker) {
-                            var markerLatLng = marker.getLatLng();
-                            if (markerLatLng.lat === lat && markerLatLng.lng === lon) {
-                                marker.openPopup();
-                            }
-                        });
-                    });
-                });
+    const map = L.map('map');
+    if (useTiles) {
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+        }).addTo(map);
+    }
+    const markers = locations.map(function(loc) {
+        const popup = document.createElement('div');
+        const title = document.createElement('b');
+        title.textContent = loc.name;
+        popup.append(title, document.createElement('br'),
+                     document.createTextNode('Type: ' + loc.type), document.createElement('br'),
+                     document.createTextNode('Coordinates: ' + loc.lat + ', ' + loc.lon));
+        return L.marker([loc.lat, loc.lon], {icon: icon}).addTo(map).bindPopup(popup);
+    });
+    if (markers.length > 0) {
+        map.fitBounds(L.featureGroup(markers).getBounds().pad(0.1), {maxZoom: 15});
+    } else {
+        map.setView([0, 0], 2);
+    }
+    document.querySelectorAll('.location-row').forEach(function(row) {
+        row.addEventListener('click', function() {
+            const lat = parseFloat(this.getAttribute('data-lat'));
+            const lon = parseFloat(this.getAttribute('data-lon'));
+            map.setView([lat, lon], 15);
+            markers.forEach(function(marker) {
+                const ll = marker.getLatLng();
+                if (ll.lat === lat && ll.lng === lon) { marker.openPopup(); }
             });
-        </script>
-        """)
-        
-        f.write("</div>") # End of section
+        });
+    });
+});
+</script>
+</div>""")
 
     def _generate_relationship_graph(self, f):
-        """Generate an interactive social graph visualization of entity relationships"""
-        # Skip if there's no useful data to visualize
+        """Interactive graph of users, emails, domains and IPs (d3 inlined)."""
         if not self.users and not self.emails and not self.internal_domains:
             return
-        
-        # Prepare nodes and links data
+
         nodes = []
         links = []
-        node_index = {}  # To track node indices
-        
-        # Helper to add a node if it doesn't exist
-        def add_node(id, label, type):
-            if id not in node_index:
-                node_index[id] = len(nodes)
-                nodes.append({
-                    "id": id,
-                    "label": label,
-                    "type": type
-                })
-            return node_index[id]
-        
-        # Filter out non-human emails
-        system_emails = ['noreply', 'no-reply', 'donotreply', 'admin@', 'administrator', 
-                         'info@', 'support@', 'help@', 'contact@', 'webmaster@', 
+        node_ids = set()
+        link_keys = set()
+
+        def add_node(node_id, label, node_type):
+            if node_id not in node_ids:
+                node_ids.add(node_id)
+                nodes.append({"id": node_id, "label": label, "type": node_type})
+            return node_id
+
+        def add_link(source, target, link_type):
+            key = (source, target, link_type)
+            if key not in link_keys:
+                link_keys.add(key)
+                links.append({"source": source, "target": target, "type": link_type})
+
+        def is_user_like(value):
+            return 0 < len(value) <= 40 and not value.startswith('/') and '\\' not in value
+
+        system_emails = ['noreply', 'no-reply', 'donotreply', 'admin@', 'administrator',
+                         'info@', 'support@', 'help@', 'contact@', 'webmaster@',
                          'postmaster@', 'hostmaster@', 'sales@', 'marketing@']
-        
-        human_emails = []
-        for email in self.emails:
-            if not any(pattern in email.lower() for pattern in system_emails):
-                human_emails.append(email)
-        
-        # Add users first
-        for user in self.users:
-            # Skip long strings that are likely not user names
-            if len(user) > 40 or user.startswith('/') or '\\' in user:
+
+        users = sorted(u for u in self.users if is_user_like(u))
+        for user in users:
+            add_node(f"user:{user}", user, "user")
+
+        for email in sorted(self.emails):
+            if '@' not in email or any(pattern in email.lower() for pattern in system_emails):
                 continue
-            add_node(f"user_{user}", user, "user")
-        
-        # Add emails and create links to users
-        for email in human_emails:
-            if '@' in email:
-                username, domain = email.split('@')
-                
-                # Skip technical or system usernames
-                if username.lower() in ['administrator', 'admin', 'support', 'info', 'contact']:
+            username, domain = email.rsplit('@', 1)
+            if username.lower() in ('administrator', 'admin', 'support', 'info', 'contact'):
+                continue
+            email_id = add_node(f"email:{email}", email, "email")
+            domain_id = add_node(f"domain:{domain}", domain, "domain")
+            add_link(email_id, domain_id, "belongs_to")
+            uname = username.lower()
+            for user in users:
+                ul = user.lower()
+                if len(ul) < 3 or len(uname) < 3:
                     continue
-                    
-                # Add email node
-                email_idx = add_node(f"email_{email}", email, "email")
-                
-                # Add domain node
-                domain_idx = add_node(f"domain_{domain}", domain, "domain")
-                
-                # Link email to domain
-                links.append({
-                    "source": email_idx,
-                    "target": domain_idx,
-                    "type": "belongs_to"
-                })
-                
-                # Link users to emails if username matches
-                for user in self.users:
-                    # Skip non-user strings
-                    if len(user) > 40 or user.startswith('/') or '\\' in user:
-                        continue
-                    
-                    # Simple matching - can be improved
-                    if (user.lower() in username.lower() or 
-                        username.lower() in user.lower() or
-                        self._calculate_similarity(user.lower(), username.lower()) > 0.7):
-                        user_idx = node_index.get(f"user_{user}")
-                        if user_idx is not None:  # Ensure the user node exists
-                            links.append({
-                                "source": user_idx,
-                                "target": email_idx,
-                                "type": "owns"
-                            })
-        
-        # Add domains and their relationships
-        for domain in self.internal_domains:
-            # Skip overly long domains that might be error text
+                if ul in uname or uname in ul or self._calculate_similarity(ul, uname) > 0.7:
+                    add_link(f"user:{user}", email_id, "owns")
+
+        for domain in sorted(self.internal_domains):
             if len(domain) > 50:
                 continue
-                
-            domain_idx = add_node(f"domain_{domain}", domain, "domain")
-            
-            # Link domains to IPs
-            for ip in self.ip_addresses:
-                # Skip non-IP strings that might have been wrongly classified
-                try:
-                    ipaddress.ip_address(ip)  # Validate IP format
-                    if ip in self.ip_info and domain in self.ip_info[ip].get('associated_domains', []):
-                        ip_idx = add_node(f"ip_{ip}", ip, "ip")
-                        links.append({
-                            "source": domain_idx,
-                            "target": ip_idx,
-                            "type": "resolves_to"
-                        })
-                except ValueError:
-                    continue
-        
-        # Generate HTML for the visualization only if we have meaningful data
-        if len(nodes) > 1 and len(links) > 0:
-            f.write("<div class='section'>")
-            f.write("<h2>RELATIONSHIP GRAPH</h2>")
-            f.write("<p>Interactive visualization of relationships between entities discovered in metadata.</p>")
-            
-            # Controls for the graph
-            f.write("""
+            resolved = set((self.domain_data.get(domain) or {}).get('ips', ())) if self.domain_data else set()
+            resolved |= {ip for ip, info in self.ip_info.items() if domain in info.get('associated_domains', ())}
+            if not resolved and f"domain:{domain}" not in node_ids:
+                continue
+            domain_id = add_node(f"domain:{domain}", domain, "domain")
+            for ip in sorted(resolved):
+                add_link(domain_id, add_node(f"ip:{ip}", ip, "ip"), "resolves_to")
+
+        if len(nodes) <= 1 or not links:
+            return
+
+        f.write("<div class='section'><h2>RELATIONSHIP GRAPH</h2>")
+        f.write("<p>Interactive visualization of relationships between entities discovered in metadata.</p>")
+        f.write("""
             <div style="margin-bottom: 15px;">
                 <div style="margin-bottom: 10px;">
                     <strong>Filter by type:</strong>
@@ -2823,191 +2832,90 @@ class Sidikjari:
                 <input type="range" id="link-distance" min="30" max="300" value="100">
                 <label for="link-distance">Link Distance</label>
             </div>
+            <svg id="relationship-graph" width="100%" height="600" style="border: 1px solid #ccc; border-radius: 5px;"></svg>
             """)
-            
-            # SVG container for the graph
-            f.write('<svg id="relationship-graph" width="100%" height="600" style="border: 1px solid #ccc; border-radius: 5px;"></svg>')
-            
-            # Load D3.js and add visualization code
-            f.write("""
-            <script src="https://d3js.org/d3.v7.min.js"></script>
-            <script>
-            document.addEventListener('DOMContentLoaded', function() {
-                // Graph data
-                const nodes = """)
-            f.write(json.dumps(nodes))
-            f.write(";\n        const links = ")
-            f.write(json.dumps(links))
-            f.write(""";
-                
-                // Node colors by type
-                const colors = {
-                    user: "#4299E1",   // Blue
-                    email: "#48BB78",  // Green
-                    domain: "#ED8936", // Orange
-                    ip: "#9F7AEA"      // Purple
-                };
-                
-                // Node sizes by type
-                const sizes = {
-                    user: 8,
-                    email: 6,
-                    domain: 10,
-                    ip: 7
-                };
-                
-                // Set up the SVG
-                const svg = d3.select("#relationship-graph");
-                const width = svg.node().getBoundingClientRect().width;
-                const height = svg.node().getBoundingClientRect().height;
-                
-                // Create zoom behavior
-                const zoom = d3.zoom()
-                    .scaleExtent([0.1, 4])
-                    .on("zoom", (event) => {
-                        g.attr("transform", event.transform);
-                    });
-                
-                svg.call(zoom);
-                
-                // Create container for the graph
-                const g = svg.append("g");
-                
-                // Initialize the simulation
-                const simulation = d3.forceSimulation(nodes)
-                    .force("link", d3.forceLink(links).id(d => d.id).distance(100))
-                    .force("charge", d3.forceManyBody().strength(-200))
-                    .force("center", d3.forceCenter(width / 2, height / 2))
-                    .force("collision", d3.forceCollide().radius(d => sizes[d.type] * 2));
-                
-                // Create links
-                const link = g.append("g")
-                    .selectAll("line")
-                    .data(links)
-                    .join("line")
-                    .attr("stroke", "#999")
-                    .attr("stroke-opacity", 0.6)
-                    .attr("stroke-width", 1);
-                
-                // Create nodes
-                const node = g.append("g")
-                    .selectAll("circle")
-                    .data(nodes)
-                    .join("circle")
-                    .attr("r", d => sizes[d.type])
-                    .attr("fill", d => colors[d.type])
-                    .attr("class", d => `node-${d.type}`)
-                    .call(drag(simulation));
-                
-                // Add labels
-                const label = g.append("g")
-                    .selectAll("text")
-                    .data(nodes)
-                    .join("text")
-                    .text(d => d.label)
-                    .attr("font-size", 8)
-                    .attr("dx", 12)
-                    .attr("dy", ".35em")
-                    .attr("class", d => `label-${d.type}`)
-                    .attr("pointer-events", "none");
-                
-                // Initialize the simulation
-                simulation.on("tick", () => {
-                    link
-                        .attr("x1", d => d.source.x)
-                        .attr("y1", d => d.source.y)
-                        .attr("x2", d => d.target.x)
-                        .attr("y2", d => d.target.y);
-                    
-                    node
-                        .attr("cx", d => d.x)
-                        .attr("cy", d => d.y);
-                    
-                    label
-                        .attr("x", d => d.x)
-                        .attr("y", d => d.y);
-                });
-                
-                // Add tooltips
-                node.append("title")
-                    .text(d => `${d.label} (${d.type})`);
-                
-                // Implement dragging
-                function drag(simulation) {
-                    function dragstarted(event) {
-                        if (!event.active) simulation.alphaTarget(0.3).restart();
-                        event.subject.fx = event.subject.x;
-                        event.subject.fy = event.subject.y;
-                    }
-                    
-                    function dragged(event) {
-                        event.subject.fx = event.x;
-                        event.subject.fy = event.y;
-                    }
-                    
-                    function dragended(event) {
-                        if (!event.active) simulation.alphaTarget(0);
-                        event.subject.fx = null;
-                        event.subject.fy = null;
-                    }
-                    
-                    return d3.drag()
-                        .on("start", dragstarted)
-                        .on("drag", dragged)
-                        .on("end", dragended);
-                }
-                
-                // Handle type filtering
-                document.querySelectorAll('.node-type').forEach(checkbox => {
-                    checkbox.addEventListener('change', function() {
-                        const type = this.value;
-                        const isChecked = this.checked;
-                        
-                        // Update node visibility
-                        node.filter(d => d.type === type)
-                            .style("display", isChecked ? "block" : "none");
-                        
-                        // Update label visibility
-                        label.filter(d => d.type === type)
-                            .style("display", isChecked ? "block" : "none");
-                        
-                        // Update link visibility
-                        link.style("display", function(d) {
-                            const sourceType = nodes[links.indexOf(d)].source.type;
-                            const targetType = nodes[links.indexOf(d)].target.type;
-                            
-                            // Check if either end of the link is hidden
-                            const sourceVisible = document.querySelector(`.node-type[value="${sourceType}"]`).checked;
-                            const targetVisible = document.querySelector(`.node-type[value="${targetType}"]`).checked;
-                            
-                            return (sourceVisible && targetVisible) ? "block" : "none";
-                        });
-                        
-                        // Reheat the simulation
-                        simulation.alpha(0.3).restart();
-                    });
-                });
-                
-                // Reset zoom
-                document.getElementById('reset-zoom').addEventListener('click', function() {
-                    svg.transition().duration(750).call(
-                        zoom.transform,
-                        d3.zoomIdentity,
-                        d3.zoomTransform(svg.node()).invert([width / 2, height / 2])
-                    );
-                });
-                
-                // Update link distance
-                document.getElementById('link-distance').addEventListener('input', function() {
-                    const distance = parseInt(this.value);
-                    simulation.force("link").distance(distance);
-                    simulation.alpha(0.3).restart();
-                });
+        f.write("<script>" + read_asset("vendor", "d3", "d3.min.js") + "</script>")
+        f.write("<script>\ndocument.addEventListener('DOMContentLoaded', function() {\n")
+        f.write(f"    const nodes = {json_for_script(nodes)};\n")
+        f.write(f"    const links = {json_for_script(links)};\n")
+        f.write("""
+    const colors = {user: "#4299E1", email: "#48BB78", domain: "#ED8936", ip: "#9F7AEA"};
+    const sizes = {user: 8, email: 6, domain: 10, ip: 7};
+
+    const svg = d3.select("#relationship-graph");
+    const width = svg.node().getBoundingClientRect().width;
+    const height = svg.node().getBoundingClientRect().height;
+    const g = svg.append("g");
+    const zoom = d3.zoom().scaleExtent([0.1, 4]).on("zoom", (event) => g.attr("transform", event.transform));
+    svg.call(zoom);
+
+    const simulation = d3.forceSimulation(nodes)
+        .force("link", d3.forceLink(links).id(d => d.id).distance(100))
+        .force("charge", d3.forceManyBody().strength(-200))
+        .force("center", d3.forceCenter(width / 2, height / 2))
+        .force("collision", d3.forceCollide().radius(d => sizes[d.type] * 2));
+
+    const link = g.append("g").selectAll("line").data(links).join("line")
+        .attr("stroke", "#999").attr("stroke-opacity", 0.6).attr("stroke-width", 1);
+
+    const node = g.append("g").selectAll("circle").data(nodes).join("circle")
+        .attr("r", d => sizes[d.type])
+        .attr("fill", d => colors[d.type])
+        .call(drag(simulation));
+    node.append("title").text(d => `${d.label} (${d.type})`);
+
+    const label = g.append("g").selectAll("text").data(nodes).join("text")
+        .text(d => d.label)
+        .attr("font-size", 8).attr("dx", 12).attr("dy", ".35em")
+        .attr("pointer-events", "none");
+
+    simulation.on("tick", () => {
+        link.attr("x1", d => d.source.x).attr("y1", d => d.source.y)
+            .attr("x2", d => d.target.x).attr("y2", d => d.target.y);
+        node.attr("cx", d => d.x).attr("cy", d => d.y);
+        label.attr("x", d => d.x).attr("y", d => d.y);
+    });
+
+    function drag(simulation) {
+        return d3.drag()
+            .on("start", event => {
+                if (!event.active) simulation.alphaTarget(0.3).restart();
+                event.subject.fx = event.subject.x; event.subject.fy = event.subject.y;
+            })
+            .on("drag", event => { event.subject.fx = event.x; event.subject.fy = event.y; })
+            .on("end", event => {
+                if (!event.active) simulation.alphaTarget(0);
+                event.subject.fx = null; event.subject.fy = null;
             });
-            </script>
-            """)
-            
-            f.write("</div>") # End of section
+    }
+
+    function visibleTypes() {
+        const types = new Set();
+        document.querySelectorAll('.node-type').forEach(cb => { if (cb.checked) types.add(cb.value); });
+        return types;
+    }
+
+    document.querySelectorAll('.node-type').forEach(checkbox => {
+        checkbox.addEventListener('change', function() {
+            const visible = visibleTypes();
+            node.style("display", d => visible.has(d.type) ? null : "none");
+            label.style("display", d => visible.has(d.type) ? null : "none");
+            link.style("display", d => (visible.has(d.source.type) && visible.has(d.target.type)) ? null : "none");
+            simulation.alpha(0.3).restart();
+        });
+    });
+
+    document.getElementById('reset-zoom').addEventListener('click', function() {
+        svg.transition().duration(750).call(zoom.transform, d3.zoomIdentity);
+    });
+
+    document.getElementById('link-distance').addEventListener('input', function() {
+        simulation.force("link").distance(parseInt(this.value, 10));
+        simulation.alpha(0.3).restart();
+    });
+});
+</script>
+</div>""")
 
     def _calculate_similarity(self, str1, str2):
         """Calculate string similarity ratio for fuzzy matching"""
@@ -3016,176 +2924,146 @@ class Sidikjari:
 
     def run(self):
         """Execute the full analysis"""
-        logger.info(f"{Fore.GREEN}Starting Sidikjari analysis on {self.target_url}{Style.RESET_ALL}")
-        
-        # Step 1: Crawl website
-        self.crawl_website()
-        
-        # Step 2: Download documents
-        self.download_documents()
-        
-        # Step 3: Extract metadata
-        self.extract_all_metadata()
-        
-        # Step 4: Generate the report
-        report_path = self.generate_reports()
-        
-        logger.info(f"{Fore.GREEN}Analysis complete! Report available at: {report_path}{Style.RESET_ALL}")
+        logger.info(f"{Fore.GREEN}Starting Sidikjari analysis on {self.target_url or self.input_dir}{Style.RESET_ALL}")
+        try:
+            self.crawl_website()
+            self.download_documents()
+            self.extract_all_metadata()
+            report_path = self.generate_reports()
+        finally:
+            self.close()
+
+        if report_path:
+            logger.info(f"{Fore.GREEN}Analysis complete! Report available at: {report_path}{Style.RESET_ALL}")
+        else:
+            logger.error("Analysis finished but the report could not be generated; see the log for details")
         self._print_summary()
-    
+        return report_path
+
     def _print_summary(self):
         """Print a summary of the findings"""
-        # Make sure to use Rich's Table class, not ReportLab's
         from rich.table import Table as RichTable
-        
+
         table = RichTable(title="Sidikjari Analysis Summary")
         table.add_column("Item")
         table.add_column("Count")
-        
         table.add_row("Documents Analyzed", str(len(self.file_paths)))
         table.add_row("Users/Authors Discovered", str(len(self.users)))
         table.add_row("Email Addresses Discovered", str(len(self.emails)))
         table.add_row("Software Identified", str(len(self.software)))
+        table.add_row("Paths Discovered", str(len(self.paths)))
         table.add_row("Domains Discovered", str(len(self.internal_domains)))
         table.add_row("IP Addresses Found", str(len(self.ip_addresses)))
-        
         console.print(table)
 
-def main():
-    parser = argparse.ArgumentParser(description="Sidikjari - Metadata extraction and analysis tool")
-    parser.add_argument("--url", "-u", help="Target URL to scan")
-    parser.add_argument("--output", "-o", default="output", help="Output directory")
-    parser.add_argument("--depth", "-d", type=int, default=2, 
-                       help="Crawl depth (0=homepage only, 1=direct links, 2=links from direct links, etc.). Higher values crawl more of the site but take longer.")
-    parser.add_argument("--threads", "-t", type=int, default=10, help="Number of threads")
-    parser.add_argument("--local", "-l", help="Local directory of files to analyze (instead of URL)")
-    parser.add_argument("--time-delay", type=float, default=0.0,
-                       help="Delay in seconds between web requests to avoid overwhelming the server (e.g., 0.5)")
-    parser.add_argument("--user-agent", choices=["default", "chrome", "firefox", "safari", "edge", "mobile", "random"],
-                       default="default", help="User agent to use for web requests")
-    
-    args = parser.parse_args()
-    
-    # Create output directory before setting up logging
-    output_dir = args.output
-    os.makedirs(output_dir, exist_ok=True)
-    
-    # Reconfigure logging to use the output directory
-    log_path = os.path.join(output_dir, "Sidikjari.log")
-    
-    # Clear existing handlers and add new ones
-    for handler in logging.root.handlers[:]:
-        logging.root.removeHandler(handler)
-    
-    logging.basicConfig(
-        level=logging.INFO,
-        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-        handlers=[
-            logging.FileHandler(log_path),
-            logging.StreamHandler()
-        ]
-    )
-    
-    logger = logging.getLogger("Sidikjari")
-    
-    # Print banner
-    print(f"""{Fore.CYAN}
-    ████████████████████████
-    █                                           █
-    █              SIDIKJARI                    █
-    █                                           █
-    █  Metadata extraction and analysis tool    █
-    █                                           █
-    ████████████████████████
-    {Style.RESET_ALL}""")
-    
-    if not args.url and not args.local:
-        parser.print_help()
-        print(f"\n{Fore.RED}Error: You must provide either a URL to scan or a local directory{Style.RESET_ALL}")
-        sys.exit(1)
-    
-    # Check for required dependencies
-    if not shutil.which('exiftool'):
-        print(f"\n{Fore.RED}Error: ExifTool is required but not found in PATH. Please install ExifTool.{Style.RESET_ALL}")
-        print(f"{Fore.YELLOW}Installation instructions: https://exiftool.org/install.html{Style.RESET_ALL}")
-        sys.exit(1)
-    
-    # Check for Selenium if using URL scanning (for screenshots)
-    if args.url:
-        try:
-            from selenium import webdriver
-        except ImportError:
-            print(f"\n{Fore.YELLOW}Warning: Selenium is not installed. Website screenshots will be disabled.{Style.RESET_ALL}")
-            print(f"{Fore.YELLOW}To _analyze_domain_infoenable screenshots, install Selenium: pip install selenium webdriver-manager{Style.RESET_ALL}")
-    
-    try:
-        if args.url:
-            # URL-based scanning
-            target_url = args.url
-            if not target_url.startswith(('http://', 'https://')):
-                target_url = f'https://{target_url}'
-                
-            sidikjari_scanner = Sidikjari(
-                target_url=target_url,
-                output_dir=args.output,
-                depth=args.depth,
-                threads=args.threads,
-                time_delay=args.time_delay,
-                user_agent=args.user_agent
-            )
-            
-            # Run the full analysis
-            sidikjari_scanner.run()
-            
-        else:
-            # Local directory scanning
-            print(f"{Fore.GREEN}Analyzing local directory: {args.local}{Style.RESET_ALL}")
-
-            local_sidikjari = LocalSidikjari(
-                input_dir=args.local,
-                output_dir=args.output,
-                threads=args.threads
-            )
-            
-            # Run the full analysis
-            local_sidikjari.run()
-            
-    except Exception as e:
-        logger.error(f"Error during execution: {str(e)}")
-        print(f"\n{Fore.RED}An error occurred: {str(e)}{Style.RESET_ALL}")
-        # Print traceback for debugging
-        import traceback
-        traceback.print_exc()
-        sys.exit(1)
 
 class LocalSidikjari(Sidikjari):
     """Version of Sidikjari that works with local files instead of crawling websites"""
-    
-    def __init__(self, input_dir, output_dir="output", threads=10, report_format="text"):
-        super().__init__(target_url=None, output_dir=output_dir, threads=threads, report_format=report_format)
-        self.input_dir = input_dir
-    
+
+    def __init__(self, input_dir, output_dir="output", threads=10, **kwargs):
+        self.input_dir = os.path.abspath(input_dir)
+        super().__init__(target_url=None, output_dir=output_dir, threads=threads, **kwargs)
+        self.use_filesystem_dates = True
+
     def crawl_website(self):
         """Find local files instead of crawling websites"""
         logger.info(f"{Fore.GREEN}Scanning directory: {self.input_dir}{Style.RESET_ALL}")
         self._find_local_documents()
-    
+
     def download_documents(self):
         """No need to download documents as they're already local"""
         logger.info(f"{Fore.GREEN}Found {len(self.file_paths)} local documents to analyze{Style.RESET_ALL}")
-        
+
     def _find_local_documents(self):
-        """Find all documents in the input directory"""
-        for root, _, files in os.walk(self.input_dir):
+        """Find all documents in the input directory (skipping our own output directory)"""
+        output_dir = os.path.abspath(self.output_dir)
+        for root, dirs, files in os.walk(self.input_dir):
+            dirs[:] = [d for d in dirs if os.path.abspath(os.path.join(root, d)) != output_dir]
             for file in files:
                 file_path = os.path.join(root, file)
-                file_ext = os.path.splitext(file)[1].lower().replace('.', '')
-                
-                if file_ext in self.interesting_extensions:
+                file_ext = os.path.splitext(file)[1].lower().lstrip('.')
+                if file_ext in self.interesting_extensions and os.path.isfile(file_path):
                     self.file_paths.add(file_path)
                     logger.info(f"Found document to analyze: {file_path} ({file_ext})")
-        
         logger.info(f"{Fore.GREEN}Found {len(self.file_paths)} documents{Style.RESET_ALL}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Sidikjari - Metadata extraction and analysis tool")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--url", "-u", help="Target URL to scan")
+    source.add_argument("--local", "-l", help="Local directory of files to analyze (instead of URL)")
+    parser.add_argument("--output", "-o", default="output", help="Output directory")
+    parser.add_argument("--depth", "-d", type=int, default=2,
+                        help="Crawl depth (0=homepage and the documents it links, 1=pages linked from it, etc.)")
+    parser.add_argument("--threads", "-t", type=int, default=10, help="Number of worker threads")
+    parser.add_argument("--time-delay", type=float, default=0.0,
+                        help="Minimum delay in seconds between web requests across all threads (e.g., 0.5)")
+    parser.add_argument("--user-agent", choices=["default", "chrome", "firefox", "safari", "edge", "mobile", "random"],
+                        default="default", help="User agent to use for web requests")
+    parser.add_argument("--timeout", type=float, default=15.0, help="Per-request timeout in seconds (default: 15)")
+    parser.add_argument("--max-file-size", type=float, default=DEFAULT_MAX_FILE_MB,
+                        help=f"Skip documents larger than this many MB (default: {DEFAULT_MAX_FILE_MB})")
+    parser.add_argument("--verify-tls", action="store_true",
+                        help="Verify TLS certificates on web requests (off by default for assessment targets)")
+    parser.add_argument("--no-map-tiles", action="store_true",
+                        help="Do not load OpenStreetMap tiles in the report's GPS map (fully offline report)")
+    parser.add_argument("--verbose", "-v", action="store_true", help="Debug logging")
+    parser.add_argument("--version", action="version", version=f"Sidikjari {get_version()}")
+
+    args = parser.parse_args()
+
+    if not args.url and not args.local:
+        parser.print_help()
+        print(f"\n{Fore.RED}Error: You must provide either a URL to scan or a local directory{Style.RESET_ALL}")
+        sys.exit(1)
+    if args.threads < 1 or args.depth < 0 or args.time_delay < 0 or args.timeout <= 0 or args.max_file_size <= 0:
+        parser.error("--threads must be >= 1; --depth and --time-delay >= 0; --timeout and --max-file-size > 0")
+    if args.local and not os.path.isdir(args.local):
+        parser.error(f"--local directory does not exist: {args.local}")
+
+    os.makedirs(args.output, exist_ok=True)
+    setup_logging(args.output, args.verbose)
+
+    print(f"""{Fore.CYAN}
+    ███████████████████████████████████████████████
+    █                                             █
+    █                 SIDIKJARI                   █
+    █                                             █
+    █   Metadata extraction and analysis tool     █
+    █                                             █
+    ███████████████████████████████████████████████
+    {Style.RESET_ALL}""")
+
+    if not shutil.which('exiftool'):
+        print(f"\n{Fore.RED}Error: ExifTool is required but not found in PATH. Please install ExifTool.{Style.RESET_ALL}")
+        print(f"{Fore.YELLOW}Installation instructions: https://exiftool.org/install.html{Style.RESET_ALL}")
+        sys.exit(1)
+
+    if args.url and not Sidikjari.find_chrome():
+        print(f"\n{Fore.YELLOW}Warning: Chrome/Chromium not found. Website and form screenshots will be skipped.{Style.RESET_ALL}")
+        print(f"{Fore.YELLOW}Install google-chrome or chromium, or set SIDIKJARI_CHROME to the browser binary.{Style.RESET_ALL}")
+
+    common = dict(output_dir=args.output, threads=args.threads, time_delay=args.time_delay,
+                  user_agent=args.user_agent, verify_tls=args.verify_tls,
+                  max_file_mb=args.max_file_size, timeout=args.timeout)
+    try:
+        if args.url:
+            scanner = Sidikjari(target_url=args.url, depth=args.depth, **common)
+        else:
+            print(f"{Fore.GREEN}Analyzing local directory: {args.local}{Style.RESET_ALL}")
+            scanner = LocalSidikjari(input_dir=args.local, **common)
+        scanner.map_tiles = not args.no_map_tiles
+        report = scanner.run()
+        sys.exit(0 if report else 2)
+    except KeyboardInterrupt:
+        print(f"\n{Fore.YELLOW}Interrupted.{Style.RESET_ALL}")
+        sys.exit(130)
+    except Exception as e:
+        logger.exception("Error during execution")
+        print(f"\n{Fore.RED}An error occurred: {e}{Style.RESET_ALL}")
+        sys.exit(1)
+
 
 if __name__ == "__main__":
     main()

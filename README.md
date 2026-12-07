@@ -16,13 +16,13 @@ Sidikjari helps identify sensitive information unintentionally exposed in docume
   * Image files with EXIF data (JPG, JPEG, PNG, GIF)
   * CSV files and structured data
 * **SSL Certificate Analysis**: Evaluates security of target's SSL implementation
-* **Website Screenshot Capture**: Takes full-page screenshots of target websites
+* **Website Screenshot Capture**: Captures the landing page and full-page shots of pages with sensitive forms using headless Chrome directly (no WebDriver)
 * **Domain Intelligence Collection**: Gathers WHOIS data, DNS records, and domain status information
 * **IP Address Analysis**: Collects detailed information about discovered IP addresses, including geolocation, ASN data, and reverse DNS
 * **GPS Data Extraction and Mapping**: Creates interactive maps for documents containing geolocation data
 * **Entity Relationship Analysis**: Builds interactive visualization graphs showing connections between users, domains, emails, and IP addresses
 * **Multi-Threaded Performance**: Concurrent operations for significantly faster analysis
-* **Interactive HTML Reporting**: Generates comprehensive reports with collapsible sections, interactive visualizations, and detailed findings
+* **Interactive HTML Reporting**: Generates a self-contained report with collapsible sections, interactive visualizations, and detailed findings. All target-derived values are HTML-escaped and no third-party scripts are loaded
 * **Local File Analysis Mode**: Can analyze directories of local files instead of crawling websites
 * **Customizable Crawling Parameters**: Configurable user-agent types and request throttling
 * **Extensive Logging**: Maintains detailed logs of all actions for audit purposes
@@ -38,10 +38,10 @@ Sidikjari helps identify sensitive information unintentionally exposed in docume
 * Collects temporal data to establish document timelines
 
 **Requirements**
-* Python 3.6+
+* Python 3.9+ with the `venv` module
 * ExifTool (must be installed and available in PATH)
-* wkhtmltoimage (for screenshot capabilities)
-* Various Python libraries (including requests, BeautifulSoup, magic, PyPDF2, PIL, docx, openpyxl, etc.)
+* Google Chrome or Chromium (optional; for screenshots. Set `SIDIKJARI_CHROME` if it is not on PATH)
+* Python libraries from `requirements.txt` (installed automatically into a local venv on first run)
 
 **Practical Applications**
 * Security assessments and penetration testing
@@ -59,44 +59,67 @@ git clone https://github.com/sec0ps/sidikjari.git
 cd sidikjari
 ```
 
-2. Install required Python dependencies:
+2. Install system dependencies:
 ```
-pip install -r requirements.txt
-sudo apt install wkhtmltopdf exiftool
+sudo apt install python3-venv libimage-exiftool-perl chromium   # or google-chrome-stable
 ```
+
+3. Run it. On first execution Sidikjari creates `./.venv` next to the script, installs `requirements.txt` into it, and re-launches itself inside the venv. Later runs reuse the venv and only reinstall when a package is missing or `requirements.txt` changes.
+```
+python3 sidikjari.py --help
+```
+
+If you launch it from an already-activated venv, that venv is used instead. Set `SIDIKJARI_VENV=/path/to/venv` to relocate the managed venv, or `SIDIKJARI_NO_VENV=1` to disable venv handling and only verify that dependencies are present.
 
 ## Usage
 
 ### Analyze a Website
 
 ```
-python sidikjari.py --url example.com --output results --depth 2 --threads 10
+python3 sidikjari.py --url example.com --output results --depth 2 --threads 10
 ```
 
 ### Analyze Local Files
 
 ```
-python sidikjari.py --local /path/to/documents --output results --threads 10
+python3 sidikjari.py --local /path/to/documents --output results --threads 10
 ```
 
 ### Command Line Options
 
 - `--url`, `-u`: Target URL to scan
-- `--output`, `-o`: Output directory (default: "output")
-- `--depth`, `-d`: Crawl depth (0=homepage only, 1=direct links, etc.)
-- `--threads`, `-t`: Number of concurrent threads (default: 10)
 - `--local`, `-l`: Local directory of files to analyze (instead of URL)
-- `--time-delay`: Delay in seconds between web requests (default: 0.0)
+- `--output`, `-o`: Output directory (default: "output")
+- `--depth`, `-d`: Crawl depth (0=homepage and the documents it links, 1=pages linked from the homepage, etc.)
+- `--threads`, `-t`: Number of concurrent threads for crawling, downloading and extraction (default: 10)
+- `--time-delay`: Minimum delay in seconds between web requests, enforced across all threads (default: 0.0)
 - `--user-agent`: User agent type to use ("default", "chrome", "firefox", "safari", "edge", "mobile", or "random")
+- `--timeout`: Per-request timeout in seconds (default: 15)
+- `--max-file-size`: Skip documents larger than this many MB (default: 100)
+- `--verify-tls`: Verify TLS certificates on web requests (off by default so self-signed assessment targets still crawl)
+- `--no-map-tiles`: Omit OpenStreetMap tiles from the GPS map so the report makes no network requests when opened
+- `--verbose`, `-v`: Debug logging
+- `--version`: Print the version
+
+Environment variables: `SIDIKJARI_CHROME` (browser binary), `SIDIKJARI_VENV` (venv location), `SIDIKJARI_NO_VENV=1` (disable venv management).
+
+### Output
+
+- `Sidikjari_report.html` - the report (Leaflet and d3 are embedded from `assets/vendor`, so it works offline; only the GPS map tiles are fetched from OpenStreetMap, and only when GPS data exists)
+- `documents/` - downloaded files, named `<sha1(url)[:10]>_<filename>` so identically named files from different paths never collide
+- `screenshots/`, `form_screenshots/` - headless Chrome captures
+- `Sidikjari.log` - run log
+
+To brand the report, drop `report_background.jpg` or `report_background.png` into `assets/`; it is embedded into the report rather than linked.
 
 ## Report Features
 
 The HTML report generated by Sidikjari includes:
 
 - **Domain Information**: Registration details, WHOIS data
-- **SSL Certificate Analysis**: Validation, algorithms, expiration, security assessment
+- **Discovered Information**: Consolidated users, email addresses, software, file paths (including UNC shares), domains with resolved IPs, and IP addresses
+- **SSL Certificate Analysis**: Chain validation result, protocol, cipher, key size, signature algorithm, expiration, SANs. Self-signed and invalid certificates are still reported
 - **Document Metadata**: Comprehensive details extracted from each document
-- **Discovered Information**: Users, email addresses, internal paths, software versions
 - **Interactive Maps**: Visual representation of GPS coordinates found in documents
 - **Relationship Graphs**: Interactive visualization of connections between discovered entities
 - **Website Screenshots**: Visual capture of the target website
