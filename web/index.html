@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<!--
+  Sidikjari - web console
+  Red Cell Security, LLC  -  MIT License
+  Served by webui.py. Single-page app, vanilla JS, no build step.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Sidikjari Console</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<header id="topbar">
+  <div class="brand">
+    <span class="logo">&#9670;</span>
+    <span class="name">SIDIKJARI</span>
+    <span class="ver" id="ver"></span>
+  </div>
+  <div class="topstat">
+    <span class="kv"><span class="dot" id="dotExif"></span><label>exiftool</label></span>
+    <span class="kv"><span class="dot" id="dotChrome"></span><label>chrome</label></span>
+    <span class="kv"><label>running</label><b id="running">0</b></span>
+    <span class="kv"><label>results</label><b id="outDir" class="mono">-</b></span>
+  </div>
+</header>
+
+<main id="grid">
+  <!-- NEW SCAN -->
+  <section class="pane" id="scanPane">
+    <div class="pane-h">New scan</div>
+    <form id="scanForm" class="form" autocomplete="off">
+      <label class="field"><span>Client</span>
+        <input id="fClient" type="text" list="clientList" placeholder="client identifier" required
+               autocorrect="off" autocapitalize="off" spellcheck="false">
+        <datalist id="clientList"></datalist>
+      </label>
+      <div class="field"><span>Source</span>
+        <div class="seg">
+          <label><input type="radio" name="mode" value="url" checked> URL</label>
+          <label><input type="radio" name="mode" value="local"> Local folder</label>
+        </div>
+      </div>
+      <label class="field"><span id="targetLabel">Target URL</span>
+        <input id="fTarget" type="text" placeholder="https://example.com" required
+               autocorrect="off" autocapitalize="off" spellcheck="false">
+      </label>
+      <div class="row2">
+        <label class="field urlonly"><span>Depth</span><input id="fDepth" type="number" min="0" max="10" value="2"></label>
+        <label class="field"><span>Threads</span><input id="fThreads" type="number" min="1" max="64" value="10"></label>
+      </div>
+      <div class="row2 urlonly">
+        <label class="field"><span>Delay (s)</span><input id="fDelay" type="number" min="0" max="60" step="0.1" value="0"></label>
+        <label class="field"><span>User agent</span><select id="fUA"></select></label>
+      </div>
+      <details class="adv">
+        <summary>Advanced</summary>
+        <div class="row2 urlonly">
+          <label class="field"><span>Request timeout (s)</span><input id="fTimeout" type="number" min="1" max="300" value="15"></label>
+          <label class="field"><span>Screenshot wait (s)</span><input id="fShotTimeout" type="number" min="5" max="300" value="20"></label>
+        </div>
+        <label class="field urlonly"><span>Max file size (MB)</span><input id="fMaxFile" type="number" min="0.1" max="4096" step="0.1" value="100"></label>
+        <label class="chk urlonly"><input type="checkbox" id="fVerifyTls"> Verify TLS certificates</label>
+        <label class="chk"><input type="checkbox" id="fMapTiles" checked> OpenStreetMap tiles in report map</label>
+      </details>
+      <button id="btnStart" class="btn accent" type="submit">Start scan</button>
+    </form>
+  </section>
+
+  <!-- RUNS -->
+  <section class="pane" id="runsPane">
+    <div class="pane-h">Clients &amp; runs
+      <input id="runFilter" type="text" placeholder="filter" class="filter"
+             autocorrect="off" autocapitalize="off" spellcheck="false">
+    </div>
+    <div id="runList" class="runlist"><p class="muted pad">No runs yet.</p></div>
+  </section>
+
+  <!-- DETAIL -->
+  <section class="pane" id="detailPane">
+    <div class="pane-h">Run <span class="muted mono" id="detailKey"></span></div>
+    <div id="detailHead" class="detail-head"><p class="muted">Select a run, or start a scan.</p></div>
+    <div class="actions">
+      <a id="btnReport" class="btn" target="_blank" rel="noopener" hidden>Open report</a>
+      <a id="btnZip" class="btn" hidden>Download .zip</a>
+      <button id="btnCancel" class="btn danger" hidden>Cancel</button>
+    </div>
+    <div class="pane-h sub">Log <label class="chk right"><input type="checkbox" id="followLog" checked> follow</label></div>
+    <pre id="log" class="log"></pre>
+  </section>
+</main>
+
+<div id="toast" class="toast hidden"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

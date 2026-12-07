@@ -1,0 +1,263 @@
+/* =============================================================================
+   Sidikjari web console - app.js
+   Red Cell Security, LLC - MIT License
+   Vanilla JS single-page app. Talks to webui.py over fetch + Server-Sent
+   Events. The HttpOnly cookie set on first load carries the token, so fetch
+   and EventSource are same-origin and need no extra header. All server data
+   is rendered with textContent / DOM APIs, never innerHTML.
+   ========================================================================== */
+"use strict";
+
+const S = {
+  clients: [],
+  selected: null,          // "client/run"
+  refreshTimer: null,
+  lastRefresh: 0,
+};
+
+/* ---- helpers ---- */
+async function api(path, opts) {
+  const r = await fetch(path, Object.assign({ headers: { "Content-Type": "application/json" }, credentials: "same-origin" }, opts || {}));
+  let body = null;
+  try { body = await r.json(); } catch (e) { body = null; }
+  if (!r.ok) throw new Error((body && body.error) || (r.status + " " + r.statusText));
+  return body;
+}
+const get = (p) => api(p);
+const post = (p, data) => api(p, { method: "POST", body: JSON.stringify(data || {}) });
+const $ = (id) => document.getElementById(id);
+
+function el(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") node.className = v;
+    else if (k === "text") node.textContent = v;
+    else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, v);
+  }
+  for (const c of children) if (c != null) node.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  return node;
+}
+
+function toast(msg, kind) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.className = "toast " + (kind || "");
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => { t.className = "toast hidden"; }, kind === "err" ? 7000 : 3500);
+}
+
+const enc = encodeURIComponent;
+const runUrl = (key) => { const [c, r] = key.split("/"); return `/api/runs/${enc(c)}/${enc(r)}`; };
+const fmtTime = (iso) => iso ? iso.replace("T", " ") : "";
+const ACTIVE = new Set(["running", "queued", "cancelling"]);
+
+/* ---- status ---- */
+async function loadStatus() {
+  try {
+    const st = await get("/api/status");
+    $("ver").textContent = "v" + st.version;
+    $("dotExif").className = "dot " + (st.exiftool ? "on" : "err");
+    $("dotChrome").className = "dot " + (st.chrome ? "on" : "err");
+    $("dotChrome").title = st.chrome ? "Chrome found" : "Chrome not found - screenshots disabled";
+    $("running").textContent = st.running + " / " + st.max_jobs;
+    $("outDir").textContent = st.output_dir;
+    const ua = $("fUA");
+    if (!ua.options.length) {
+      for (const name of st.user_agents) ua.append(el("option", { value: name, text: name }));
+    }
+  } catch (e) { toast(e.message, "err"); }
+}
+
+/* ---- runs list ---- */
+async function loadRuns() {
+  try {
+    const data = await get("/api/runs");
+    S.clients = data.clients;
+    renderRuns();
+    const dl = $("clientList");
+    dl.replaceChildren(...S.clients.map(c => el("option", { value: c.client })));
+  } catch (e) { toast(e.message, "err"); }
+}
+
+function renderRuns() {
+  const filter = $("runFilter").value.trim().toLowerCase();
+  const list = $("runList");
+  const collapsed = new Set([...list.querySelectorAll(".client.collapsed")].map(n => n.dataset.client));
+  list.replaceChildren();
+  let shown = 0;
+  for (const c of S.clients) {
+    const runs = c.runs.filter(r => !filter ||
+      [c.client, c.client_slug, r.target, r.run, r.status].join(" ").toLowerCase().includes(filter));
+    if (!runs.length) continue;
+    shown++;
+    const box = el("div", { class: "client" + (collapsed.has(c.client_slug) ? " collapsed" : "") });
+    box.dataset.client = c.client_slug;
+    box.append(el("div", { class: "client-h", onclick: () => box.classList.toggle("collapsed") },
+      el("span", { text: c.client }), el("span", { class: "count", text: runs.length + " run" + (runs.length === 1 ? "" : "s") })));
+    for (const r of runs) {
+      const key = c.client_slug + "/" + r.run;
+      const row = el("div", { class: "run" + (S.selected === key ? " sel" : ""), onclick: () => selectRun(key) },
+        el("div", { class: "rt", text: r.target || r.run }),
+        el("div", { class: "rm" },
+          el("span", { class: "chip st-" + r.status, text: r.status }),
+          el("span", { text: fmtTime(r.started) }),
+          r.counts ? el("span", { text: `${r.counts.documents_analyzed || r.counts.documents_found || 0} docs` }) : null));
+      box.append(row);
+    }
+    list.append(box);
+  }
+  if (!shown) list.append(el("p", { class: "muted pad", text: filter ? "No matching runs." : "No runs yet." }));
+}
+
+/* ---- run detail ---- */
+async function selectRun(key) {
+  S.selected = key;
+  renderRuns();
+  await loadDetail(true);
+}
+
+async function loadDetail(replaceLog) {
+  if (!S.selected) return;
+  const key = S.selected;
+  let info;
+  try { info = await get(runUrl(key) + (replaceLog ? "" : "?log=0")); } catch (e) { toast(e.message, "err"); return; }
+  if (S.selected !== key) return;
+  $("detailKey").textContent = key;
+
+  const head = $("detailHead");
+  head.replaceChildren(
+    el("div", { class: "tgt", text: info.target || "" }),
+    el("div", { class: "meta" },
+      el("span", { class: "chip st-" + info.status, text: info.status }),
+      el("span", { text: "client: " + (info.client || info.client_slug) }),
+      el("span", { text: info.mode === "local" ? "local folder" : "url" }),
+      el("span", { text: "started " + fmtTime(info.started) }),
+      info.finished ? el("span", { text: "finished " + fmtTime(info.finished) }) : null));
+  if (info.error) head.append(el("div", { class: "err", text: info.error }));
+  const c = info.counts || {};
+  const tiles = [["pages", c.pages_visited], ["docs found", c.documents_found], ["docs analyzed", c.documents_analyzed],
+                 ["forms", c.forms], ["users", c.users], ["emails", c.emails], ["software", c.software],
+                 ["paths", c.paths], ["domains", c.domains], ["IPs", c.ip_addresses]];
+  head.append(el("div", { class: "counts" },
+    ...tiles.filter(([, v]) => v != null).map(([l, v]) => el("div", { class: "count" }, el("b", { text: v }), el("label", { text: l })))));
+
+  const [client, run] = key.split("/");
+  const active = ACTIVE.has(info.status);
+  $("btnReport").hidden = !info.has_report;
+  $("btnReport").href = `/runs/${enc(client)}/${enc(run)}/report`;
+  $("btnZip").hidden = active;
+  $("btnZip").href = runUrl(key) + "/download";
+  $("btnCancel").hidden = !active || info.status === "cancelling";
+
+  if (replaceLog) {
+    const log = $("log");
+    log.replaceChildren();
+    for (const line of (info.log || "").split("\n")) if (line) appendLogLine(line, false);
+    scrollLog(true);
+  }
+}
+
+function appendLogLine(line, scroll) {
+  const cls = / - (WARNING) - /.test(line) ? "w" : / - (ERROR|CRITICAL) - /.test(line) ? "e" : "";
+  $("log").append(el("span", { class: cls, text: line + "\n" }));
+  if (scroll !== false) scrollLog(false);
+}
+
+function scrollLog(force) {
+  const log = $("log");
+  if (force || $("followLog").checked) log.scrollTop = log.scrollHeight;
+}
+
+/* ---- scan form ---- */
+function syncMode() {
+  const mode = document.querySelector('input[name="mode"]:checked').value;
+  $("scanForm").classList.toggle("hide-url", mode === "local");
+  $("targetLabel").textContent = mode === "url" ? "Target URL" : "Folder on this server";
+  $("fTarget").placeholder = mode === "url" ? "https://example.com" : "/path/to/documents";
+}
+
+async function startScan(ev) {
+  ev.preventDefault();
+  const btn = $("btnStart");
+  btn.disabled = true;
+  const body = {
+    client: $("fClient").value.trim(),
+    mode: document.querySelector('input[name="mode"]:checked').value,
+    target: $("fTarget").value.trim(),
+    depth: Number($("fDepth").value),
+    threads: Number($("fThreads").value),
+    time_delay: Number($("fDelay").value),
+    user_agent: $("fUA").value || "default",
+    timeout: Number($("fTimeout").value),
+    screenshot_timeout: Number($("fShotTimeout").value),
+    max_file_size: Number($("fMaxFile").value),
+    verify_tls: $("fVerifyTls").checked,
+    map_tiles: $("fMapTiles").checked,
+  };
+  try {
+    const r = await post("/api/scan", body);
+    toast("Scan started: " + r.client_slug + "/" + r.run, "ok");
+    $("fTarget").value = "";
+    await loadRuns();
+    await selectRun(r.client_slug + "/" + r.run);
+    loadStatus();
+  } catch (e) {
+    toast(e.message, "err");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function cancelRun() {
+  if (!S.selected) return;
+  try {
+    await post(runUrl(S.selected) + "/cancel");
+    toast("Cancelling " + S.selected);
+    loadDetail(false);
+  } catch (e) { toast(e.message, "err"); }
+}
+
+/* ---- live stream ---- */
+function scheduleRefresh() {
+  const now = Date.now();
+  if (now - S.lastRefresh > 1500) { S.lastRefresh = now; refresh(); return; }
+  if (S.refreshTimer) return;
+  S.refreshTimer = setTimeout(() => { S.refreshTimer = null; S.lastRefresh = Date.now(); refresh(); }, 1500);
+}
+
+function refresh() {
+  loadRuns();
+  loadStatus();
+  loadDetail(false);
+}
+
+function startStream() {
+  const es = new EventSource("/api/stream");
+  es.addEventListener("log", (e) => {
+    try {
+      const d = JSON.parse(e.data);
+      if (d.run === S.selected) appendLogLine(d.line);
+    } catch (x) { /* ignore */ }
+    scheduleRefresh();
+  });
+  es.addEventListener("run", () => scheduleRefresh());
+  es.addEventListener("hello", () => {});
+  es.addEventListener("ping", () => {});
+  es.onerror = () => { /* browser reconnects automatically */ };
+}
+
+/* ---- boot ---- */
+document.addEventListener("DOMContentLoaded", () => {
+  // Drop ?token= from the address bar once the cookie has been planted
+  if (location.search.includes("token=")) history.replaceState(null, "", location.pathname);
+  document.querySelectorAll('input[name="mode"]').forEach(r => r.addEventListener("change", syncMode));
+  $("scanForm").addEventListener("submit", startScan);
+  $("btnCancel").addEventListener("click", cancelRun);
+  $("runFilter").addEventListener("input", renderRuns);
+  syncMode();
+  loadStatus();
+  loadRuns();
+  startStream();
+  setInterval(() => { loadStatus(); loadRuns(); }, 15000);
+});

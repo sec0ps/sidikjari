@@ -322,7 +322,7 @@ def _missing_system_components(want_chrome, want_venv):
 def _ensure_system_dependencies(argv):
     if any(arg in ("-h", "--help", "--version") for arg in argv):
         return
-    wants_url = any(arg in ("-u", "--url") or arg.startswith("--url=") or (arg.startswith("-u") and len(arg) > 2)
+    wants_url = any(arg in ("-u", "--url", "--web") or arg.startswith("--url=") or (arg.startswith("-u") and len(arg) > 2)
                     for arg in argv)
     opted_out_venv = os.environ.get("SIDIKJARI_NO_VENV", "").strip().lower() in ("1", "true", "yes")
     needs_venv_module = not (_in_any_venv() or opted_out_venv or os.path.isfile(_venv_python(_VENV_DIR)))
@@ -483,23 +483,87 @@ def get_version():
         return "unknown"
 
 
-def setup_logging(output_dir, verbose=False):
-    """Configure root logging to the console and <output_dir>/Sidikjari.log."""
+LOG_FORMAT = '%(asctime)s - %(levelname)s - %(message)s'
+_ANSI_RE = re.compile(r'\x1b\[[0-9;]*m')
+
+
+class PlainFormatter(logging.Formatter):
+    """Strips terminal colour codes (log files, web interface)."""
+    def format(self, record):
+        return _ANSI_RE.sub('', super().format(record))
+
+
+def setup_console_logging(verbose=False):
+    """Console logging for the process. Each run adds its own file handler (see Sidikjari.__init__)."""
     root = logging.getLogger()
     for handler in root.handlers[:]:
         root.removeHandler(handler)
         handler.close()
-    formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-    file_handler = logging.FileHandler(os.path.join(output_dir, "Sidikjari.log"), encoding="utf-8")
-    file_handler.setFormatter(formatter)
     stream_handler = logging.StreamHandler()
-    stream_handler.setFormatter(formatter)
-    root.addHandler(file_handler)
+    stream_handler.setFormatter(logging.Formatter(LOG_FORMAT))
     root.addHandler(stream_handler)
     root.setLevel(logging.DEBUG if verbose else logging.INFO)
     for noisy in ("urllib3", "ipwhois", "whois", "PIL", "charset_normalizer"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
     logging.getLogger("pypdf").setLevel(logging.ERROR)  # malformed-PDF chatter
+
+
+# -----------------------------------------------------------------------------
+# Client / run folders:  <output>/<client>/<YYYYmmdd-HHMMSS>_<target>/
+# -----------------------------------------------------------------------------
+
+DEFAULT_OUTPUT_DIR = os.environ.get("SIDIKJARI_OUTPUT") or os.path.join(_SCRIPT_DIR, "output")
+RUN_META_FILE = "run.json"
+_SAFE_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$')
+
+
+def client_slug(name):
+    """Folder name for a client identifier. Raises ValueError if nothing usable remains."""
+    slug = re.sub(r'[^A-Za-z0-9._-]+', '_', (name or '').strip()).strip('._-')[:64]
+    if not slug or not _SAFE_NAME_RE.match(slug):
+        raise ValueError("client name must contain letters or digits")
+    return slug
+
+
+def is_safe_name(name):
+    return bool(name) and bool(_SAFE_NAME_RE.match(name)) and '..' not in name
+
+
+def create_run_dir(base_dir, client, target_label):
+    """Create and return (client_slug, run_name, run_path) for a new run."""
+    slug = client_slug(client)
+    label = re.sub(r'[^A-Za-z0-9._-]+', '_', target_label or 'run').strip('._-')[:60] or 'run'
+    stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
+    client_dir = os.path.join(os.path.abspath(base_dir), slug)
+    os.makedirs(client_dir, exist_ok=True)
+    for n in range(100):
+        run_name = f"{stamp}_{label}" + (f"_{n}" if n else "")
+        run_path = os.path.join(client_dir, run_name)
+        try:
+            os.makedirs(run_path)
+            return slug, run_name, run_path
+        except FileExistsError:
+            continue
+    raise RuntimeError("could not allocate a run directory")
+
+
+def target_label_for(url=None, local_dir=None):
+    if url:
+        parsed = urlparse(url if '://' in url else f'https://{url}')
+        return (parsed.hostname or 'target') + (f"_{parsed.port}" if parsed.port else "")
+    return "local_" + os.path.basename(os.path.normpath(local_dir or 'files'))
+
+
+def read_run_meta(run_path):
+    try:
+        with open(os.path.join(run_path, RUN_META_FILE), "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+class ScanCancelled(Exception):
+    pass
 
 
 # -----------------------------------------------------------------------------
@@ -701,6 +765,230 @@ def parse_gps_coordinate(value, ref=None):
     return number
 
 
+# -----------------------------------------------------------------------------
+# Headless Chrome over the DevTools protocol (stdlib only)
+# -----------------------------------------------------------------------------
+# Chrome is driven through --remote-debugging-pipe: commands go in on fd 3 and
+# responses come back on fd 4 as NUL-terminated JSON. No WebDriver, no Python
+# browser package, and no debugging port is opened on the network. Driving the
+# page directly (instead of Chrome's --screenshot switch) means a page that
+# never finishes loading - long-polling, analytics beacons, cookie-detection
+# redirect loops - is still captured once the load deadline passes, rather
+# than the whole capture failing or being killed.
+
+class CDPError(Exception):
+    pass
+
+
+class ChromeSession:
+    """One headless Chrome process; each capture() runs in a fresh tab."""
+
+    def __init__(self, chrome, user_agent, log, ignore_cert_errors=True, should_stop=None):
+        self.should_stop = should_stop or (lambda: False)
+        self.chrome = chrome
+        self.user_agent = user_agent
+        self.log = log
+        self.ignore_cert_errors = ignore_cert_errors
+        self.proc = None
+        self._buffer = b""
+        self._next_id = 0
+        self._events = []
+        self._profile = None
+        self._stderr = None
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def start(self):
+        self._profile = tempfile.mkdtemp(prefix="sidikjari-chrome-")
+        self._stderr = tempfile.TemporaryFile()
+        cmd_read, self._cmd_write = os.pipe()     # Chrome reads commands on fd 3
+        self._resp_read, resp_write = os.pipe()   # Chrome writes responses on fd 4
+        args = [
+            self.chrome, "--headless=new", "--remote-debugging-pipe",
+            "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--hide-scrollbars",
+            "--mute-audio", "--no-first-run", "--no-default-browser-check", "--disable-extensions",
+            "--disable-background-networking", "--disable-sync", "--disable-features=Translate",
+            "--metrics-recording-only", f"--user-data-dir={self._profile}", "about:blank",
+        ]
+        if self.ignore_cert_errors:
+            args.insert(-1, "--ignore-certificate-errors")
+        # A tiny Python trampoline moves our pipe ends onto fds 3/4 and execs Chrome
+        # (a POSIX shell cannot redirect fds above 9, which a long-running process
+        # such as the web interface easily has). Both ends are first lifted above 10
+        # so remapping one can never clobber the other. Wrapper scripts that distros
+        # ship as google-chrome/chromium inherit fds 3/4 unchanged.
+        trampoline = ("import os,sys,fcntl\n"
+                      "r=fcntl.fcntl(int(sys.argv[1]),fcntl.F_DUPFD,10)\n"
+                      "w=fcntl.fcntl(int(sys.argv[2]),fcntl.F_DUPFD,10)\n"
+                      "os.dup2(r,3);os.dup2(w,4);os.close(r);os.close(w)\n"
+                      "os.execv(sys.argv[3],sys.argv[3:])\n")
+        launcher = [sys.executable, "-I", "-S", "-c", trampoline, str(cmd_read), str(resp_write)] + args
+        try:
+            self.proc = subprocess.Popen(launcher, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                         stderr=self._stderr, pass_fds=(cmd_read, resp_write))
+        finally:
+            os.close(cmd_read)
+            os.close(resp_write)
+        self.send("Target.getTargets", timeout=20)
+
+    def close(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.send("Browser.close", timeout=5)
+            except Exception:
+                pass
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+        for fd in (getattr(self, "_cmd_write", None), getattr(self, "_resp_read", None)):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self._cmd_write = self._resp_read = None
+        if self._stderr:
+            self._stderr.close()
+        if self._profile:
+            shutil.rmtree(self._profile, ignore_errors=True)
+
+    def stderr_tail(self, limit=600):
+        try:
+            self._stderr.seek(0)
+            return self._stderr.read().decode("utf-8", errors="replace").strip()[-limit:]
+        except Exception:
+            return ""
+
+    # -- protocol --
+
+    def _read_message(self, deadline):
+        import select
+        while b"\0" not in self._buffer:
+            if self.should_stop():
+                raise ScanCancelled()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("DevTools response timed out")
+            ready, _, _ = select.select([self._resp_read], [], [], min(remaining, 1.0))
+            if ready:
+                chunk = os.read(self._resp_read, 1 << 20)
+                if not chunk:
+                    raise CDPError("Chrome exited: " + (self.stderr_tail() or "no output"))
+                self._buffer += chunk
+            elif self.proc.poll() is not None:
+                raise CDPError("Chrome exited: " + (self.stderr_tail() or "no output"))
+        message, _, self._buffer = self._buffer.partition(b"\0")
+        return json.loads(message.decode("utf-8"))
+
+    def send(self, method, params=None, session_id=None, timeout=30):
+        self._next_id += 1
+        msg_id = self._next_id
+        payload = {"id": msg_id, "method": method, "params": params or {}}
+        if session_id:
+            payload["sessionId"] = session_id
+        data = json.dumps(payload).encode("utf-8") + b"\0"
+        while data:
+            written = os.write(self._cmd_write, data)
+            data = data[written:]
+        deadline = time.monotonic() + timeout
+        while True:
+            message = self._read_message(deadline)
+            if message.get("id") == msg_id:
+                if "error" in message:
+                    raise CDPError(f"{method}: {message['error'].get('message')}")
+                return message.get("result", {})
+            self._handle_event(message)
+
+    def _handle_event(self, message):
+        method = message.get("method")
+        if not method:
+            return
+        if method == "Page.javascriptDialogOpening":
+            # alert()/confirm() blocks the page; dismiss it so the capture can proceed
+            try:
+                self.send("Page.handleJavaScriptDialog", {"accept": True},
+                          session_id=message.get("sessionId"), timeout=5)
+            except Exception:
+                pass
+            return
+        self._events.append(message)
+
+    def _wait_event(self, method, session_id, timeout):
+        deadline = time.monotonic() + timeout
+        while True:
+            for i, event in enumerate(self._events):
+                if event.get("method") == method and event.get("sessionId") == session_id:
+                    del self._events[i]
+                    return True
+            try:
+                self._handle_event(self._read_message(deadline))
+            except TimeoutError:
+                return False
+
+    def _pump(self, seconds):
+        deadline = time.monotonic() + seconds
+        try:
+            while True:
+                self._handle_event(self._read_message(deadline))
+        except TimeoutError:
+            pass
+
+    def capture(self, url, output_path, width=1920, height=1080, full_page=False,
+                load_timeout=20, settle=2.0, max_height=12000):
+        """Navigate a new tab to url and save a PNG. Returns (path or None, note)."""
+        import base64
+        target_id = self.send("Target.createTarget", {"url": "about:blank"})["targetId"]
+        session_id = self.send("Target.attachToTarget", {"targetId": target_id, "flatten": True})["sessionId"]
+        note = ""
+        try:
+            self.send("Page.enable", session_id=session_id)
+            if self.ignore_cert_errors:
+                self.send("Security.setIgnoreCertificateErrors", {"ignore": True}, session_id=session_id)
+            self.send("Emulation.setUserAgentOverride", {"userAgent": self.user_agent}, session_id=session_id)
+            self.send("Emulation.setDeviceMetricsOverride",
+                      {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False},
+                      session_id=session_id)
+            self._events.clear()
+            try:
+                nav = self.send("Page.navigate", {"url": url}, session_id=session_id, timeout=load_timeout)
+                if nav.get("errorText"):
+                    return None, f"navigation failed: {nav['errorText']}"
+                loaded = self._wait_event("Page.loadEventFired", session_id, load_timeout)
+            except TimeoutError:
+                loaded = False
+            if not loaded:
+                note = f"page still loading after {load_timeout}s; captured what had rendered"
+            self._pump(settle)
+
+            params = {"format": "png"}
+            if full_page:
+                metrics = self.send("Page.getLayoutMetrics", session_id=session_id)
+                content = metrics.get("cssContentSize") or metrics.get("contentSize") or {}
+                page_height = int(min(max(content.get("height", height), height), max_height))
+                params.update({"captureBeyondViewport": True,
+                               "clip": {"x": 0, "y": 0, "width": width, "height": page_height, "scale": 1}})
+            shot = self.send("Page.captureScreenshot", params, session_id=session_id, timeout=60)
+            data = base64.b64decode(shot.get("data", ""))
+            if not data:
+                return None, "Chrome returned an empty screenshot"
+            os.makedirs(os.path.dirname(output_path), exist_ok=True)
+            with open(output_path, "wb") as fh:
+                fh.write(data)
+            return output_path, note
+        finally:
+            try:
+                self.send("Target.closeTarget", {"targetId": target_id}, timeout=10)
+            except Exception:
+                pass
+
+
 class Sidikjari:
     # Extensions never worth requesting while crawling (not HTML, not analyzed)
     SKIP_CRAWL_EXTENSIONS = {
@@ -722,7 +1010,7 @@ class Sidikjari:
 
     def __init__(self, target_url=None, output_dir="output", depth=2, threads=10, time_delay=0.0,
                  user_agent="default", verify_tls=False, max_file_mb=DEFAULT_MAX_FILE_MB,
-                 timeout=15):
+                 timeout=15, client=None, screenshot_timeout=20, map_tiles=True):
         if target_url and not target_url.startswith(('http://', 'https://')):
             target_url = f'https://{target_url}'
 
@@ -739,7 +1027,12 @@ class Sidikjari:
         self.verify_tls = bool(verify_tls)
         self.max_file_bytes = int(max_file_mb * 1024 * 1024)
         self.timeout = timeout
+        self.screenshot_timeout = max(5, int(screenshot_timeout))
+        self.client = client
         self.use_filesystem_dates = False  # only meaningful for local files
+        self.cancel_event = threading.Event()
+        self.landing_screenshot = None
+        self.run_meta = {}
 
         self.visited_urls = set()
         self.document_urls = set()
@@ -763,7 +1056,7 @@ class Sidikjari:
         self._thread_local = threading.local()
         self._rate_limiter = RateLimiter(self.time_delay)
         self._allowed_hosts = set()
-        self.map_tiles = True
+        self.map_tiles = bool(map_tiles)
 
         if not self.verify_tls:
             urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -784,6 +1077,15 @@ class Sidikjari:
         }
 
         os.makedirs(self.output_dir, exist_ok=True)
+
+        # Per-run logger: its own file in the run folder, propagating to the console.
+        # Concurrent runs (web interface) therefore never mix their log files.
+        self.log = logging.getLogger(f"Sidikjari.run.{os.path.basename(os.path.abspath(self.output_dir))}.{id(self):x}")
+        self.log.setLevel(logging.getLogger().getEffectiveLevel())  # honour --verbose
+        self._log_file_handler = logging.FileHandler(os.path.join(self.output_dir, "Sidikjari.log"), encoding="utf-8")
+        self._log_file_handler.setFormatter(PlainFormatter(LOG_FORMAT))
+        self._log_file_handler.setLevel(logging.INFO)
+        self.log.addHandler(self._log_file_handler)
 
     def _get_user_agent(self, user_agent_type):
         """Select a user agent based on the specified type"""
@@ -870,23 +1172,24 @@ class Sidikjari:
         """Crawls the target website breadth-first to find documents and forms."""
         seed = self._normalize_url(self.target_url)
         if not seed:
-            logger.error(f"Invalid target URL: {self.target_url}")
+            self.log.error(f"Invalid target URL: {self.target_url}")
             return
         self.target_url = seed
         self._allowed_hosts = {self._site_key(seed)}
+        self._start_download_pool()
 
-        logger.info(f"{Fore.GREEN}Starting crawl of {self.target_url} (depth {self.depth}, {self.threads} threads){Style.RESET_ALL}")
+        self.log.info(f"{Fore.GREEN}Starting crawl of {self.target_url} (depth {self.depth}, {self.threads} threads){Style.RESET_ALL}")
 
         frontier = [seed]
         current_depth = 0
         with concurrent.futures.ThreadPoolExecutor(max_workers=self.threads) as executor:
-            while frontier and current_depth <= self.depth:
+            while frontier and current_depth <= self.depth and not self.cancel_event.is_set():
                 with self._lock:
                     batch = [url for url in frontier if url not in self.visited_urls]
                     self.visited_urls.update(batch)
                 if not batch:
                     break
-                logger.info(f"Crawling depth {current_depth}: {len(batch)} page(s)")
+                self.log.info(f"Crawling depth {current_depth}: {len(batch)} page(s)")
                 next_frontier = set()
                 futures = {executor.submit(self._fetch_page, url, current_depth == 0): url for url in batch}
                 for future in concurrent.futures.as_completed(futures):
@@ -894,21 +1197,23 @@ class Sidikjari:
                     try:
                         next_frontier.update(future.result())
                     except Exception as e:
-                        logger.error(f"Error crawling {url}: {e}")
+                        self.log.error(f"Error crawling {url}: {e}")
                 with self._lock:
                     frontier = sorted(u for u in next_frontier if u not in self.visited_urls)
                 current_depth += 1
 
-        logger.info(f"{Fore.GREEN}Crawling complete. Visited {len(self.visited_urls)} page(s), found {len(self.document_urls)} document(s){Style.RESET_ALL}")
+        self.log.info(f"{Fore.GREEN}Crawling complete. Visited {len(self.visited_urls)} page(s), found {len(self.document_urls)} document(s){Style.RESET_ALL}")
 
-        self._capture_form_screenshots_all()
+        self._capture_site_screenshots()
 
     def _fetch_page(self, url, is_seed=False):
         """Fetch one page; record documents and forms; return same-site page links."""
+        if self.cancel_event.is_set():
+            return []
         try:
             response = self._http_get(url)
         except requests.RequestException as e:
-            logger.warning(f"Request failed for {url}: {e}")
+            self.log.warning(f"Request failed for {url}: {e}")
             return []
 
         with response:
@@ -921,14 +1226,14 @@ class Sidikjari:
                     self._allowed_hosts.add(self._site_key(final_url))
                     self.target_url = final_url
             if response.status_code != 200:
-                logger.debug(f"{url} returned HTTP {response.status_code}")
+                self.log.debug(f"{url} returned HTTP {response.status_code}")
                 return []
             content_type = response.headers.get('Content-Type', '').lower()
             if 'html' not in content_type:
                 return []
             body = self._read_capped(response, MAX_PAGE_BYTES)
         if body is None:
-            logger.warning(f"Skipping {url}: page exceeds {MAX_PAGE_BYTES // (1024 * 1024)} MB")
+            self.log.warning(f"Skipping {url}: page exceeds {MAX_PAGE_BYTES // (1024 * 1024)} MB")
             return []
 
         charset = None
@@ -966,7 +1271,8 @@ class Sidikjari:
                     is_new = link not in self.document_urls
                     self.document_urls.add(link)
                 if is_new:
-                    logger.info(f"Found document to analyze: {link} ({ext})")
+                    self.log.info(f"Found document to analyze: {link} ({ext})")
+                    self._queue_download(link)
             elif tag_name in ('a', 'area', 'iframe', 'frame') and ext not in self.SKIP_CRAWL_EXTENSIONS:
                 page_links.append(link)
         return page_links
@@ -989,7 +1295,7 @@ class Sidikjari:
         sensitive_forms = []
         for i, form_element in enumerate(forms):
             if self._is_search_form(form_element):
-                logger.debug(f"Skipping search form on {url}")
+                self.log.debug(f"Skipping search form on {url}")
                 continue
             if self._is_sensitive_form(form_element):
                 form_attrs = self._extract_form_attributes(form_element)
@@ -1002,21 +1308,26 @@ class Sidikjari:
                     'page_name': page_name
                 })
         if sensitive_forms:
-            logger.info(f"Found {len(sensitive_forms)} sensitive form(s) on {url}")
+            self.log.info(f"Found {len(sensitive_forms)} sensitive form(s) on {url}")
         return sensitive_forms
 
-    def _capture_form_screenshots_all(self):
-        """Screenshot every page that had sensitive forms (runs after the crawl, sequentially)."""
-        if not self._pending_form_pages:
+    def _capture_site_screenshots(self):
+        """Landing page plus every page with sensitive forms, in one browser session."""
+        if self.cancel_event.is_set() or not self.target_url:
             return
-        form_screenshots_dir = os.path.join(self.output_dir, "form_screenshots")
-        os.makedirs(form_screenshots_dir, exist_ok=True)
-        logger.info(f"Capturing screenshots of {len(self._pending_form_pages)} page(s) with sensitive forms")
+        host = sanitize_filename(urlparse(self.target_url).netloc or "website")
+        landing_path = os.path.join(self.output_dir, "screenshots", f"{host}_screenshot.png")
+        form_dir = os.path.join(self.output_dir, "form_screenshots")
+        jobs = [(self.target_url, landing_path, False)]
         for url, forms in sorted(self._pending_form_pages.items()):
-            screenshot_path = os.path.join(form_screenshots_dir, f"{forms[0]['page_name']}_full.png")
-            captured = self._screenshot(url, screenshot_path, full_page=True)
+            if url != self.target_url:
+                jobs.append((url, os.path.join(form_dir, f"{forms[0]['page_name']}_full.png"), True))
+        self.log.info(f"Capturing {len(jobs)} screenshot(s) with headless Chrome")
+        results = self._capture_screenshots(jobs)
+        self.landing_screenshot = results.get(self.target_url)
+        for url, forms in sorted(self._pending_form_pages.items()):
             for form in forms:
-                form['screenshot_path'] = captured
+                form['screenshot_path'] = results.get(url) or (self.landing_screenshot if url == self.target_url else None)
                 self.form_data.append(form)
 
     def _is_search_form(self, form_element):
@@ -1143,9 +1454,12 @@ class Sidikjari:
 
     def _form_screenshot_src(self, form):
         path = form.get('screenshot_path')
-        if path and os.path.exists(path):
-            return rel_url(path, self.output_dir)
-        return None
+        if not path or not os.path.exists(path):
+            return None
+        cache = self.__dict__.setdefault('_data_uri_cache', {})
+        if path not in cache:
+            cache[path] = self._image_data_uri(path)
+        return cache[path]
 
     def _generate_single_form_display(self, f, form):
         """Generate HTML for displaying a single form in full size"""
@@ -1164,10 +1478,8 @@ class Sidikjari:
         src = self._form_screenshot_src(form)
         if src:
             f.write(f"""
-        <div style="text-align: center; margin: 20px 0;">
-            <a href="{src}" target="_blank" rel="noopener noreferrer">
-                <img src="{src}" alt="{esc(form['title'])}" style="max-width: 100%; border: 1px solid #ddd; border-radius: 5px; box-shadow: 0 2px 5px rgba(0,0,0,0.1);" />
-            </a>
+        <div style="text-align: center; margin: 20px 0; overflow: auto;">
+            <img src="{src}" alt="{esc(form['title'])}" class="zoomable" style="max-width: 100%; border: 1px solid #ddd; border-radius: 5px; box-shadow: 0 2px 5px rgba(0,0,0,0.1); cursor: zoom-in;" />
         </div>
         """)
         else:
@@ -1196,14 +1508,12 @@ class Sidikjari:
         """Add JavaScript for a lightbox/modal viewer for the form gallery"""
         form_data = {}
         for form in self.form_data:
-            path = form.get('screenshot_path')
             attributes = {k: (" ".join(map(str, v)) if isinstance(v, list) else str(v))
                           for k, v in form['attributes'].items()}
             form_data[form['form_id']] = {
                 'title': form['title'],
                 'url': form['url'],
                 'attributes': attributes,
-                'screenshot': os.path.relpath(path, self.output_dir).replace(os.sep, '/') if path and os.path.exists(path) else '',
             }
 
         f.write("""
@@ -1273,7 +1583,8 @@ class Sidikjari:
                         modalAttributes.append(heading, list);
                     }
 
-                    if (form.screenshot) { modalImage.src = form.screenshot; modalImage.style.display = ''; }
+                    const thumb = this.querySelector('img');
+                    if (thumb) { modalImage.src = thumb.src; modalImage.style.display = ''; }
                     else { modalImage.removeAttribute('src'); modalImage.style.display = 'none'; }
                     modalLink.href = isHttp(form.url) ? form.url : '#';
 
@@ -1308,110 +1619,152 @@ class Sidikjari:
             cls._chrome_path_cache = _find_chrome_binary() or ""
         return cls._chrome_path_cache or None
 
-    def _screenshot(self, url, output_path, full_page=False, window=(1920, 1080), budget_ms=8000):
-        """Capture a screenshot with headless Chrome. Returns output_path or None."""
+    def _capture_screenshots(self, jobs):
+        """Capture [(url, output_path, full_page), ...] with one headless Chrome.
+        Returns {url: saved_path_or_None}."""
+        results = {url: None for url, _, _ in jobs}
         chrome = self.find_chrome()
         if not chrome:
-            if not getattr(self, "_chrome_warned", False):
-                logger.warning("Chrome/Chromium not found - screenshots disabled (set SIDIKJARI_CHROME to the binary path)")
-                self._chrome_warned = True
-            return None
-        if self._normalize_url(url) is None:
-            return None
+            self.log.warning("Chrome/Chromium not found - screenshots disabled (set SIDIKJARI_CHROME to the binary path)")
+            return results
+        if os.name == "nt":
+            for url, path, full_page in jobs:
+                if not self.cancel_event.is_set():
+                    results[url] = self._screenshot_cli(chrome, url, path, full_page)
+            return results
 
-        width, height = (1366, 4000) if full_page else window
+        session = None
+        try:
+            for url, path, full_page in jobs:
+                if self.cancel_event.is_set():
+                    break
+                if self._normalize_url(url) is None:
+                    continue
+                for attempt in (1, 2):
+                    try:
+                        if session is None:
+                            session = ChromeSession(chrome, self.user_agent, self.log,
+                                                    should_stop=self.cancel_event.is_set)
+                            session.start()
+                        self._rate_limiter.wait()
+                        saved, note = session.capture(
+                            url, path, width=1366 if full_page else 1920, height=900 if full_page else 1080,
+                            full_page=full_page, load_timeout=self.screenshot_timeout)
+                        if saved:
+                            self.log.info(f"Screenshot saved to {saved}" + (f" ({note})" if note else ""))
+                        else:
+                            self.log.warning(f"No screenshot for {url}: {note}")
+                        results[url] = saved
+                        break
+                    except (CDPError, TimeoutError, OSError, ValueError) as e:
+                        retry = attempt == 1
+                        self.log.warning(f"Chrome error capturing {url}: {e}" +
+                                         ("; retrying with a fresh browser" if retry else ""))
+                        if session is not None:
+                            session.close()
+                            session = None
+                        if not retry:
+                            break
+        finally:
+            if session is not None:
+                session.close()
+        return results
+
+    def _screenshot_cli(self, chrome, url, output_path, full_page=False):
+        """Windows fallback: Chrome's --screenshot switch (no DevTools pipe support)."""
+        width, height = (1366, 4000) if full_page else (1920, 1080)
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
-        if os.path.exists(output_path):
-            os.remove(output_path)
-
         with tempfile.TemporaryDirectory(prefix="sidikjari-chrome-") as profile_dir:
-            cmd = [
-                chrome,
-                "--headless=new",
-                "--disable-gpu",
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-                "--hide-scrollbars",
-                "--mute-audio",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-extensions",
-                "--disable-background-networking",
-                "--disable-sync",
-                "--metrics-recording-only",
-                "--ignore-certificate-errors",
-                f"--user-data-dir={profile_dir}",
-                f"--user-agent={self.user_agent}",
-                f"--window-size={width},{height}",
-                f"--virtual-time-budget={budget_ms}",
-                f"--screenshot={output_path}",
-                url,
-            ]
+            cmd = [chrome, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run",
+                   "--ignore-certificate-errors", f"--user-data-dir={profile_dir}",
+                   f"--user-agent={self.user_agent}", f"--window-size={width},{height}",
+                   f"--virtual-time-budget={self.screenshot_timeout * 1000}",
+                   f"--screenshot={output_path}", url]
             self._rate_limiter.wait()
             try:
-                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                               timeout=max(60, budget_ms // 1000 + 45), check=False)
-            except subprocess.TimeoutExpired:
-                logger.warning(f"Headless Chrome timed out capturing {url}")
+                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=self.screenshot_timeout + 45, check=False)
+            except (subprocess.TimeoutExpired, OSError) as e:
+                self.log.warning(f"Headless Chrome failed capturing {url}: {e}")
                 return None
-            except OSError as e:
-                logger.warning(f"Could not launch Chrome ({chrome}): {e}")
-                return None
-
-        if not (os.path.exists(output_path) and os.path.getsize(output_path) > 0):
-            logger.warning(f"Failed to capture screenshot for {url}")
-            return None
-
-        if full_page:
-            self._trim_screenshot(output_path)
-        logger.info(f"Screenshot saved to {output_path}")
-        return output_path
-
-    @staticmethod
-    def _trim_screenshot(path, padding=20):
-        """Crop the uniform background below the page content of a tall capture."""
-        try:
-            from PIL import ImageChops
-            with Image.open(path) as img:
-                rgb = img.convert("RGB")
-                background = Image.new("RGB", rgb.size, rgb.getpixel((0, rgb.height - 1)))
-                bbox = ImageChops.difference(rgb, background).getbbox()
-                if bbox and bbox[3] + padding < rgb.height:
-                    rgb.crop((0, 0, rgb.width, bbox[3] + padding)).save(path)
-        except Exception as e:
-            logger.debug(f"Could not trim screenshot {path}: {e}")
+        if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+            self.log.info(f"Screenshot saved to {output_path}")
+            return output_path
+        self.log.warning(f"Failed to capture screenshot for {url}")
+        return None
 
     def close(self):
-        """Release per-run resources."""
+        """Release per-run resources (HTTP session of the calling thread, log file)."""
         session = getattr(self._thread_local, "session", None)
         if session is not None:
             session.close()
+
+    def _close_log(self):
+        for handler in self.log.handlers[:]:
+            self.log.removeHandler(handler)
+            handler.close()
+
+    def cancel(self):
+        """Request cancellation; workers stop at their next checkpoint."""
+        self.cancel_event.set()
+        self.log.warning("Cancellation requested")
+
+    def _checkpoint(self):
+        if self.cancel_event.is_set():
+            raise ScanCancelled()
 
     # ------------------------------------------------------------------
     # Downloading
     # ------------------------------------------------------------------
 
+    def _start_download_pool(self):
+        """Downloads start as soon as the crawler finds a document, on their own pool,
+        sharing the global rate limiter with the crawl."""
+        self._documents_dir = os.path.join(self.output_dir, "documents")
+        os.makedirs(self._documents_dir, exist_ok=True)
+        with self._lock:
+            if getattr(self, "_download_pool", None) is None:
+                self._download_pool = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=self.threads, thread_name_prefix="sidikjari-download")
+                self._download_futures = {}
+
+    def _queue_download(self, url):
+        with self._lock:
+            pool = getattr(self, "_download_pool", None)
+            if pool is None or url in self._download_futures or self.cancel_event.is_set():
+                return
+            self._download_futures[url] = pool.submit(self._download_document, url, self._documents_dir)
+
+    def _shutdown_downloads(self):
+        with self._lock:
+            pool = getattr(self, "_download_pool", None)
+            self._download_pool = None
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
+
     def download_documents(self):
-        """Downloads all discovered documents for metadata extraction"""
-        logger.info(f"{Fore.GREEN}Downloading {len(self.document_urls)} documents{Style.RESET_ALL}")
-
-        documents_dir = os.path.join(self.output_dir, "documents")
-        os.makedirs(documents_dir, exist_ok=True)
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=self.threads) as executor:
-            futures = {executor.submit(self._download_document, doc_url, documents_dir): doc_url
-                       for doc_url in sorted(self.document_urls)}
-            for future in concurrent.futures.as_completed(futures):
-                doc_url = futures[future]
-                try:
-                    file_path = future.result()
-                    if file_path:
-                        with self._lock:
-                            self.file_paths.add(file_path)
-                except Exception as e:
-                    logger.error(f"Error downloading {doc_url}: {e}")
-
-        logger.info(f"{Fore.GREEN}Downloaded {len(self.file_paths)} documents{Style.RESET_ALL}")
+        """Wait for the downloads queued during the crawl (queueing any not yet started)."""
+        self._start_download_pool()
+        for url in sorted(self.document_urls):
+            self._queue_download(url)
+        with self._lock:
+            futures = dict(self._download_futures)
+        pending = sum(1 for fut in futures.values() if not fut.done())
+        self.log.info(f"{Fore.GREEN}{len(futures) - pending} of {len(futures)} documents already fetched during the crawl; "
+                      f"waiting for {pending}{Style.RESET_ALL}")
+        for future in concurrent.futures.as_completed(futures.values()):
+            doc_url = next(url for url, fut in futures.items() if fut is future)
+            try:
+                file_path = future.result()
+                if file_path:
+                    with self._lock:
+                        self.file_paths.add(file_path)
+            except concurrent.futures.CancelledError:
+                pass
+            except Exception as e:
+                self.log.error(f"Error downloading {doc_url}: {e}")
+        self._shutdown_downloads()
+        self.log.info(f"{Fore.GREEN}Downloaded {len(self.file_paths)} documents{Style.RESET_ALL}")
 
     @staticmethod
     def _local_filename(url):
@@ -1422,26 +1775,30 @@ class Sidikjari:
 
     def _download_document(self, url, output_dir):
         """Downloads a single document (streamed, size-capped). Returns local path or None."""
+        if self.cancel_event.is_set():
+            return None
         file_path = os.path.join(output_dir, self._local_filename(url))
         temp_path = file_path + ".part"
         try:
-            response = self._http_get(url, timeout=max(self.timeout, 30))
+            response = self._http_get(url, timeout=self.timeout)
         except requests.RequestException as e:
-            logger.warning(f"Failed to download {url}: {e}")
+            self.log.warning(f"Failed to download {url}: {e}")
             return None
 
         try:
             with response:
                 if response.status_code != 200:
-                    logger.warning(f"Failed to download {url}, status code: {response.status_code}")
+                    self.log.warning(f"Failed to download {url}, status code: {response.status_code}")
                     return None
                 length = response.headers.get('Content-Length')
                 if length and length.isdigit() and int(length) > self.max_file_bytes:
-                    logger.warning(f"Skipping {url}: {int(length)} bytes exceeds --max-file-size")
+                    self.log.warning(f"Skipping {url}: {int(length)} bytes exceeds --max-file-size")
                     return None
                 written = 0
                 with open(temp_path, 'wb') as fh:
                     for chunk in response.iter_content(chunk_size=65536):
+                        if self.cancel_event.is_set():
+                            raise ValueError("cancelled")
                         written += len(chunk)
                         if written > self.max_file_bytes:
                             raise ValueError("exceeds --max-file-size")
@@ -1449,7 +1806,7 @@ class Sidikjari:
                 last_modified = response.headers.get('Last-Modified')
             os.replace(temp_path, file_path)
         except (requests.RequestException, OSError, ValueError) as e:
-            logger.warning(f"Failed to download {url}: {e}")
+            self.log.warning(f"Failed to download {url}: {e}")
             if os.path.exists(temp_path):
                 os.remove(temp_path)
             return None
@@ -1458,7 +1815,7 @@ class Sidikjari:
             self.source_urls[file_path] = url
             if last_modified:
                 self.server_last_modified[file_path] = last_modified
-        logger.info(f"Downloaded {url} to {file_path}")
+        self.log.info(f"Downloaded {url} to {file_path}")
         return file_path
 
     # ------------------------------------------------------------------
@@ -1468,7 +1825,7 @@ class Sidikjari:
     def extract_all_metadata(self):
         """Extracts metadata from all downloaded files"""
         files = sorted(self.file_paths)
-        logger.info(f"{Fore.GREEN}Extracting metadata from {len(files)} files{Style.RESET_ALL}")
+        self.log.info(f"{Fore.GREEN}Extracting metadata from {len(files)} files{Style.RESET_ALL}")
 
         exif_results = self._run_exiftool_batch(files)
 
@@ -1479,7 +1836,7 @@ class Sidikjari:
                 try:
                     future.result()
                 except Exception as e:
-                    logger.error(f"Error processing {file_path}: {e}")
+                    self.log.error(f"Error processing {file_path}: {e}")
 
         self._analyze_metadata()
 
@@ -1551,6 +1908,8 @@ class Sidikjari:
 
     def _process_file(self, file_path, exif_metadata=None):
         """Process a single file to extract metadata"""
+        if self.cancel_event.is_set():
+            return
         extension = os.path.splitext(file_path)[1].lower().lstrip('.')
         record = self._doc(file_path)
 
@@ -1565,7 +1924,7 @@ class Sidikjari:
         if extractor:
             extractor(file_path)
         else:
-            logger.warning(f"No specific metadata extractor available for {file_path}")
+            self.log.warning(f"No specific metadata extractor available for {file_path}")
 
     def _flatten_metadata(self, metadata, prefix=''):
         """Flatten nested metadata dictionaries for easier access and reporting"""
@@ -1615,7 +1974,7 @@ class Sidikjari:
                 if not record['modification_date']:
                     record['modification_date'] = modification_time.isoformat()
         except OSError as e:
-            logger.error(f"Error extracting filesystem metadata for {file_path}: {e}")
+            self.log.error(f"Error extracting filesystem metadata for {file_path}: {e}")
 
     def _run_exiftool_batch(self, files):
         """Run exiftool over all files in a few batched processes. Returns {path: metadata}."""
@@ -1642,7 +2001,7 @@ class Sidikjari:
                         if source:
                             batch_results[source] = item
             except (subprocess.TimeoutExpired, json.JSONDecodeError, OSError) as e:
-                logger.error(f"exiftool batch failed: {e}")
+                self.log.error(f"exiftool batch failed: {e}")
             finally:
                 try:
                     os.remove(argfile)
@@ -1664,7 +2023,7 @@ class Sidikjari:
                 meta = self._exiftool_single(fp)
             if meta:
                 final[fp] = meta
-        logger.info(f"exiftool returned metadata for {len(final)}/{len(files)} files")
+        self.log.info(f"exiftool returned metadata for {len(final)}/{len(files)} files")
         return final
 
     def _exiftool_single(self, file_path):
@@ -1678,7 +2037,7 @@ class Sidikjari:
                 if data and isinstance(data, list):
                     return data[0]
         except (subprocess.TimeoutExpired, json.JSONDecodeError, OSError) as e:
-            logger.error(f"Error running exiftool on {file_path}: {e}")
+            self.log.error(f"Error running exiftool on {file_path}: {e}")
         return {}
 
     def _process_key_metadata_fields(self, file_path, metadata):
@@ -1783,7 +2142,7 @@ class Sidikjari:
                         if cell:
                             self._extract_from_text(cell, file_path)
         except (OSError, csv.Error) as e:
-            logger.error(f"Error extracting CSV metadata from {file_path}: {e}")
+            self.log.error(f"Error extracting CSV metadata from {file_path}: {e}")
 
     @staticmethod
     def _format_pdf_date(value):
@@ -1803,7 +2162,7 @@ class Sidikjari:
                 try:
                     reader.decrypt("")
                 except Exception:
-                    logger.info(f"PDF is encrypted, text not extracted: {file_path}")
+                    self.log.info(f"PDF is encrypted, text not extracted: {file_path}")
             info = reader.metadata
             if info:
                 self._add_user(file_path, info.author)
@@ -1838,16 +2197,16 @@ class Sidikjari:
                 try:
                     text = reader.pages[page_num].extract_text()
                 except Exception as text_e:
-                    logger.debug(f"Error extracting text from page {page_num} of {file_path}: {text_e}")
+                    self.log.debug(f"Error extracting text from page {page_num} of {file_path}: {text_e}")
                     continue
                 if text:
                     extracted_text.append(text)
                     self._extract_from_text(text, file_path)
             if page_count > MAX_PDF_TEXT_PAGES:
-                logger.info(f"{file_path}: text extracted from first {MAX_PDF_TEXT_PAGES} of {page_count} pages")
+                self.log.info(f"{file_path}: text extracted from first {MAX_PDF_TEXT_PAGES} of {page_count} pages")
             self.document_content[file_path] = "\n".join(extracted_text)[:2000]
         except Exception as e:
-            logger.error(f"Error extracting PDF metadata from {file_path}: {e}")
+            self.log.error(f"Error extracting PDF metadata from {file_path}: {e}")
 
     def _extract_ooxml_properties(self, file_path):
         """Read docProps/core.xml and docProps/app.xml from any OOXML (docx/xlsx/pptx) file."""
@@ -1890,7 +2249,7 @@ class Sidikjari:
                             elif tag == 'Template':
                                 self._extract_from_text(node.text, file_path)
         except (zipfile.BadZipFile, ET.ParseError, KeyError, OSError) as e:
-            logger.error(f"Error reading Office properties from {file_path}: {e}")
+            self.log.error(f"Error reading Office properties from {file_path}: {e}")
 
     def extract_docx_metadata(self, file_path):
         """Extract metadata and text from DOCX files"""
@@ -1908,7 +2267,7 @@ class Sidikjari:
                     for para in part.paragraphs:
                         self._extract_from_text(para.text, file_path)
         except Exception as e:
-            logger.error(f"Error extracting DOCX text from {file_path}: {e}")
+            self.log.error(f"Error extracting DOCX text from {file_path}: {e}")
 
     def extract_xlsx_metadata(self, file_path):
         """Extract metadata and cell text from XLSX files"""
@@ -1922,7 +2281,7 @@ class Sidikjari:
                         if isinstance(value, str) and value:
                             self._extract_from_text(value, file_path)
         except Exception as e:
-            logger.error(f"Error extracting XLSX text from {file_path}: {e}")
+            self.log.error(f"Error extracting XLSX text from {file_path}: {e}")
         finally:
             if wb is not None:
                 wb.close()
@@ -1943,7 +2302,7 @@ class Sidikjari:
                         if node.text:
                             self._extract_from_text(node.text, file_path)
         except (zipfile.BadZipFile, ET.ParseError, OSError) as e:
-            logger.error(f"Error extracting PPTX text from {file_path}: {e}")
+            self.log.error(f"Error extracting PPTX text from {file_path}: {e}")
 
     def extract_image_metadata(self, file_path):
         """Extract EXIF fields via Pillow (GPS and the full tag set come from exiftool)"""
@@ -1964,7 +2323,7 @@ class Sidikjari:
                             if tag == 'XPAuthor':
                                 self._add_user(file_path, value)
         except Exception as e:
-            logger.error(f"Error extracting image metadata from {file_path}: {e}")
+            self.log.error(f"Error extracting image metadata from {file_path}: {e}")
 
     def _extract_from_text(self, text, file_path=None):
         """Extract emails, URLs, domains, paths, usernames and IPs from text."""
@@ -2030,7 +2389,7 @@ class Sidikjari:
 
     def _analyze_metadata(self):
         """Group findings by domain and resolve discovered domains in parallel."""
-        logger.info(f"{Fore.GREEN}Analyzing collected metadata{Style.RESET_ALL}")
+        self.log.info(f"{Fore.GREEN}Analyzing collected metadata{Style.RESET_ALL}")
 
         domain_data = defaultdict(lambda: {
             'users': set(),
@@ -2054,7 +2413,7 @@ class Sidikjari:
 
         domains = sorted(self.internal_domains)
         if domains:
-            logger.info(f"Resolving {len(domains)} discovered domain(s)")
+            self.log.info(f"Resolving {len(domains)} discovered domain(s)")
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(32, self.threads * 2)) as executor:
                 for domain, ips in executor.map(resolve, domains):
                     for ip in ips:
@@ -2065,7 +2424,7 @@ class Sidikjari:
 
     def generate_reports(self, domain_data=None):
         """Generate the HTML report. Returns the report path, or None on failure."""
-        logger.info(f"{Fore.GREEN}Generating report{Style.RESET_ALL}")
+        self.log.info(f"{Fore.GREEN}Generating report{Style.RESET_ALL}")
 
         if domain_data:
             self.domain_data = domain_data
@@ -2084,20 +2443,20 @@ class Sidikjari:
             except ValueError:
                 target_ip = None
         if target_ip is not None:
-            logger.info(f"Target is an IP address ({target_ip}); skipping WHOIS/DNS domain lookups")
+            self.log.info(f"Target is an IP address ({target_ip}); skipping WHOIS/DNS domain lookups")
             if target_ip.is_global:
                 self._get_ip_info(str(target_ip), str(target_ip))
             domain_info = {'is_ip': True, 'ip_addresses': [str(target_ip)]}
         elif target_domain:
             try:
                 domain_info = self._analyze_domain_info(target_domain)
-                logger.info(f"Collected WHOIS data for {target_domain}")
+                self.log.info(f"Collected WHOIS data for {target_domain}")
             except Exception as e:
-                logger.error(f"Error collecting WHOIS data: {e}")
+                self.log.error(f"Error collecting WHOIS data: {e}")
 
         report_path = os.path.join(self.output_dir, "Sidikjari_report.html")
         if self._generate_html_report(report_path, target_domain, domain_info):
-            logger.info(f"{Fore.GREEN}Report generated: {report_path}{Style.RESET_ALL}")
+            self.log.info(f"{Fore.GREEN}Report generated: {report_path}{Style.RESET_ALL}")
             return report_path
         return None
 
@@ -2153,9 +2512,9 @@ class Sidikjari:
 
         # Get WHOIS information
         try:
-            logger.info(f"Getting WHOIS information for {domain}")
+            self.log.info(f"Getting WHOIS information for {domain}")
             w = whois.whois(domain)
-            logger.debug(f"Raw WHOIS data: {w}")
+            self.log.debug(f"Raw WHOIS data: {w}")
 
             # Convert data to a dictionary for easier handling
             whois_dict = {}
@@ -2247,7 +2606,7 @@ class Sidikjari:
             # Process raw text data using regex if available
             if hasattr(w, 'text') and w.text:
                 whois_text = w.text.lower()
-                logger.debug(f"Processing raw WHOIS text: {whois_text[:200]}...")  # Log first 200 chars
+                self.log.debug(f"Processing raw WHOIS text: {whois_text[:200]}...")  # Log first 200 chars
 
                 # Process contact information using regex for each contact type
                 for contact_type in ['registrant', 'admin', 'tech']:
@@ -2279,12 +2638,12 @@ class Sidikjari:
                     if ns_matches:
                         domain_info['name_servers'] = [ns.strip() for ns in ns_matches]
         except Exception as e:
-            logger.error(f"Error getting WHOIS information for {domain}: {e}")
-            logger.debug("WHOIS traceback", exc_info=True)
+            self.log.error(f"Error getting WHOIS information for {domain}: {e}")
+            self.log.debug("WHOIS traceback", exc_info=True)
 
         # Get DNS A records
         try:
-            logger.info(f"Getting DNS A records for {domain}")
+            self.log.info(f"Getting DNS A records for {domain}")
             # First try to get all A records
             answers = dns_resolve(domain, 'A')
             for answer in answers:
@@ -2304,21 +2663,21 @@ class Sidikjari:
                         domain_info['ip_addresses'].append(ip)
                         self._get_ip_info(ip, domain)
             except Exception as www_e:
-                logger.debug(f"Error resolving www.{domain}: {str(www_e)}")
+                self.log.debug(f"Error resolving www.{domain}: {str(www_e)}")
         except Exception as dns_e:
-            logger.error(f"Error resolving DNS A records for {domain}: {str(dns_e)}")
+            self.log.error(f"Error resolving DNS A records for {domain}: {str(dns_e)}")
 
         # Get MX records
         try:
-            logger.info(f"Getting DNS MX records for {domain}")
+            self.log.info(f"Getting DNS MX records for {domain}")
             mx_records = dns_resolve(domain, 'MX')
             for mx in mx_records:
                 domain_info['mx_records'].append(f"{mx.preference} {mx.exchange}")
         except Exception as mx_e:
-            logger.debug(f"Error resolving MX records for {domain}: {str(mx_e)}")
+            self.log.debug(f"Error resolving MX records for {domain}: {str(mx_e)}")
 
         # Log the collected information
-        logger.info(f"Completed domain info collection for {domain}")
+        self.log.info(f"Completed domain info collection for {domain}")
 
         return domain_info
 
@@ -2349,7 +2708,7 @@ class Sidikjari:
                 ip_data['asn'] = results.get('asn')
                 ip_data['organization'] = results.get('asn_description')
         except Exception as e:
-            logger.warning(f"Error getting WHOIS information for IP {ip}: {e}")
+            self.log.warning(f"Error getting WHOIS information for IP {ip}: {e}")
 
         try:
             ip_data['reverse_dns'] = socket.gethostbyaddr(ip)[0]
@@ -2506,6 +2865,13 @@ class Sidikjari:
                 });
             }
             if (coll.length > 0) { coll[0].click(); }
+            document.querySelectorAll('img.zoomable').forEach(function(img) {
+                img.addEventListener('click', function() {
+                    var full = this.style.maxWidth === 'none';
+                    this.style.maxWidth = full ? '100%' : 'none';
+                    this.style.cursor = full ? 'zoom-in' : 'zoom-out';
+                });
+            });
         });
     </script>
 </head>
@@ -2543,7 +2909,7 @@ class Sidikjari:
             os.replace(temp_path, report_path)
             return True
         except Exception:
-            logger.exception("Error generating HTML report")
+            self.log.exception("Error generating HTML report")
             if os.path.exists(temp_path):
                 os.remove(temp_path)
             return False
@@ -2713,7 +3079,7 @@ class Sidikjari:
             return None
         # An explicit port only applies to https:// targets; for http:// check 443 on the same host
         port = parsed_url.port if parsed_url.scheme == 'https' and parsed_url.port else 443
-        logger.info(f"Getting SSL certificate information for {hostname}:{port}")
+        self.log.info(f"Getting SSL certificate information for {hostname}:{port}")
 
         def handshake(verify):
             context = ssl.create_default_context()
@@ -2732,10 +3098,10 @@ class Sidikjari:
             try:
                 der, cipher, protocol = handshake(False)
             except (OSError, ssl.SSLError) as e2:
-                logger.warning(f"No TLS certificate retrieved from {hostname}:{port}: {e2}")
+                self.log.warning(f"No TLS certificate retrieved from {hostname}:{port}: {e2}")
                 return None
         except (OSError, ssl.SSLError) as e:
-            logger.warning(f"No TLS certificate retrieved from {hostname}:{port}: {e}")
+            self.log.warning(f"No TLS certificate retrieved from {hostname}:{port}: {e}")
             return None
 
         try:
@@ -2744,7 +3110,7 @@ class Sidikjari:
             from cryptography.hazmat.primitives import hashes
             cert = x509.load_der_x509_certificate(der)
         except Exception as e:
-            logger.error(f"Could not parse certificate for {hostname}: {e}")
+            self.log.error(f"Could not parse certificate for {hostname}: {e}")
             return None
 
         def name_dict(name):
@@ -2820,7 +3186,7 @@ class Sidikjari:
         cert_info['security_assessment'] = assessment
         cert_info['security_issues'] = issues
 
-        logger.info(f"Retrieved SSL certificate information for {hostname}")
+        self.log.info(f"Retrieved SSL certificate information for {hostname}")
         return cert_info
 
     def _generate_ssl_certificate_section(self, f, target_url, domain_info):
@@ -2870,31 +3236,31 @@ class Sidikjari:
         self._write_kv_rows(f, rows, table_class='metadata-table')
         f.write("</div></div>")
 
-    def _capture_website_screenshot(self, target_url):
-        """Capture a screenshot of the target website's landing page"""
-        screenshots_dir = os.path.join(self.output_dir, "screenshots")
-        host = sanitize_filename(urlparse(target_url).netloc or "website")
-        screenshot_path = os.path.join(screenshots_dir, f"{host}_screenshot.png")
-        logger.info(f"Capturing screenshot of {target_url} with headless Chrome")
-        return self._screenshot(target_url, screenshot_path, window=(1920, 1080))
+    @staticmethod
+    def _image_data_uri(path):
+        """Embed a screenshot so the report is a single self-contained file."""
+        import base64
+        try:
+            with open(path, "rb") as fh:
+                return "data:image/png;base64," + base64.b64encode(fh.read()).decode("ascii")
+        except OSError:
+            return None
 
     def _generate_screenshot_section(self, f, target_url):
         """Generate a section with a screenshot of the website"""
-        screenshot_path = self._capture_website_screenshot(target_url)
+        screenshot_path = getattr(self, "landing_screenshot", None)
         if not screenshot_path or not os.path.exists(screenshot_path):
             return
-        src = rel_url(screenshot_path, self.output_dir)
+        src = self._image_data_uri(screenshot_path)
+        if not src:
+            return
         capture_time = datetime.fromtimestamp(os.path.getmtime(screenshot_path))
         f.write("<div class='section'><h2>WEBSITE SCREENSHOT</h2>")
-        f.write(f"<p>Screenshot captured on: {esc(capture_time.strftime('%Y-%m-%d %H:%M:%S'))}</p>")
+        f.write(f"<p>Screenshot captured on: {esc(capture_time.strftime('%Y-%m-%d %H:%M:%S'))} "
+                f"&middot; <span style='color:#7f8c8d'>click to toggle full size</span></p>")
         f.write(f"""
-            <div style="text-align: center; margin: 20px 0;">
-                <img src="{src}" alt="Website Screenshot" style="max-width: 100%; border: 1px solid #ddd; border-radius: 5px; box-shadow: 0 2px 5px rgba(0,0,0,0.1);" />
-            </div>
-            <div style="text-align: center; margin-bottom: 20px;">
-                <a href="{src}" target="_blank" rel="noopener noreferrer" style="display: inline-block; padding: 8px 16px; background-color: #3498db; color: white; text-decoration: none; border-radius: 4px;">
-                    View Full Size Screenshot
-                </a>
+            <div style="text-align: center; margin: 20px 0; overflow: auto;">
+                <img src="{src}" alt="Website Screenshot" class="zoomable" style="max-width: 100%; border: 1px solid #ddd; border-radius: 5px; box-shadow: 0 2px 5px rgba(0,0,0,0.1); cursor: zoom-in;" />
             </div>
             </div>""")
 
@@ -3135,22 +3501,84 @@ class Sidikjari:
         from difflib import SequenceMatcher
         return SequenceMatcher(None, str1, str2).ratio()
 
-    def run(self):
-        """Execute the full analysis"""
-        logger.info(f"{Fore.GREEN}Starting Sidikjari analysis on {self.target_url or self.input_dir}{Style.RESET_ALL}")
-        try:
-            self.crawl_website()
-            self.download_documents()
-            self.extract_all_metadata()
-            report_path = self.generate_reports()
-        finally:
-            self.close()
+    def summary_counts(self):
+        return {
+            "pages_visited": len(self.visited_urls),
+            "documents_found": len(self.document_urls),
+            "documents_analyzed": len(self.file_paths),
+            "forms": len(self.form_data),
+            "users": len(self.users),
+            "emails": len(self.emails),
+            "software": len(self.software),
+            "paths": len(self.paths),
+            "domains": len(self.internal_domains),
+            "ip_addresses": len(self.ip_addresses),
+        }
 
-        if report_path:
-            logger.info(f"{Fore.GREEN}Analysis complete! Report available at: {report_path}{Style.RESET_ALL}")
-        else:
-            logger.error("Analysis finished but the report could not be generated; see the log for details")
-        self._print_summary()
+    def _write_run_meta(self, **updates):
+        """Persist run.json in the run folder (read by the web interface)."""
+        if not self.run_meta:
+            run_path = os.path.abspath(self.output_dir)
+            self.run_meta = {
+                "tool": "Sidikjari",
+                "version": get_version(),
+                "client": self.client,
+                "client_slug": os.path.basename(os.path.dirname(run_path)),
+                "run": os.path.basename(run_path),
+                "mode": "local" if self.input_dir else "url",
+                "target": self.target_url or self.input_dir,
+                "options": {
+                    "depth": self.depth, "threads": self.threads, "time_delay": self.time_delay,
+                    "user_agent": self.user_agent, "verify_tls": self.verify_tls,
+                    "max_file_mb": round(self.max_file_bytes / (1024 * 1024), 2), "timeout": self.timeout,
+                    "screenshot_timeout": self.screenshot_timeout, "map_tiles": self.map_tiles,
+                },
+            }
+        self.run_meta.update(updates)
+        path = os.path.join(self.output_dir, RUN_META_FILE)
+        try:
+            with open(path + ".tmp", "w", encoding="utf-8") as fh:
+                json.dump(self.run_meta, fh, indent=2, default=str)
+            os.replace(path + ".tmp", path)
+        except OSError as e:
+            self.log.warning(f"Could not write {RUN_META_FILE}: {e}")
+
+    def run(self, print_summary=True):
+        """Execute the full analysis. Returns the report path, or None."""
+        self._write_run_meta(status="running", started=datetime.now().isoformat(timespec="seconds"))
+        status, error, report_path = "failed", None, None
+        try:
+            self.log.info(f"{Fore.GREEN}Starting Sidikjari analysis on {self.target_url or self.input_dir}"
+                          f"{f' for client {self.client}' if self.client else ''}{Style.RESET_ALL}")
+            self.log.info(f"Results folder: {os.path.abspath(self.output_dir)}")
+            self.crawl_website()
+            self._checkpoint()
+            self.download_documents()
+            self._checkpoint()
+            self.extract_all_metadata()
+            self._checkpoint()
+            report_path = self.generate_reports()
+            if report_path:
+                status = "completed"
+                self.log.info(f"{Fore.GREEN}Analysis complete! Report available at: {report_path}{Style.RESET_ALL}")
+            else:
+                self.log.error("Analysis finished but the report could not be generated; see the log for details")
+        except ScanCancelled:
+            status = "cancelled"
+            self.log.warning("Run cancelled; partial results are in the run folder")
+        except Exception as e:
+            error = str(e)
+            self.log.exception("Run failed")
+        finally:
+            self._shutdown_downloads()
+            self.close()
+            self._write_run_meta(status=status, error=error,
+                                 finished=datetime.now().isoformat(timespec="seconds"),
+                                 report=os.path.basename(report_path) if report_path else None,
+                                 counts=self.summary_counts())
+            self._close_log()
+        if print_summary:
+            self._print_summary()
         return report_path
 
     def _print_summary(self):
@@ -3180,33 +3608,40 @@ class LocalSidikjari(Sidikjari):
 
     def crawl_website(self):
         """Find local files instead of crawling websites"""
-        logger.info(f"{Fore.GREEN}Scanning directory: {self.input_dir}{Style.RESET_ALL}")
+        self.log.info(f"{Fore.GREEN}Scanning directory: {self.input_dir}{Style.RESET_ALL}")
         self._find_local_documents()
 
     def download_documents(self):
         """No need to download documents as they're already local"""
-        logger.info(f"{Fore.GREEN}Found {len(self.file_paths)} local documents to analyze{Style.RESET_ALL}")
+        self.log.info(f"{Fore.GREEN}Found {len(self.file_paths)} local documents to analyze{Style.RESET_ALL}")
 
     def _find_local_documents(self):
         """Find all documents in the input directory (skipping our own output directory)"""
-        output_dir = os.path.abspath(self.output_dir)
+        run_dir = os.path.abspath(self.output_dir)
+        output_base = os.path.dirname(os.path.dirname(run_dir))  # <output>/<client>/<run>
+        excluded = {run_dir, output_base}
         for root, dirs, files in os.walk(self.input_dir):
-            dirs[:] = [d for d in dirs if os.path.abspath(os.path.join(root, d)) != output_dir]
+            if self.cancel_event.is_set():
+                return
+            dirs[:] = [d for d in dirs if os.path.abspath(os.path.join(root, d)) not in excluded]
             for file in files:
                 file_path = os.path.join(root, file)
                 file_ext = os.path.splitext(file)[1].lower().lstrip('.')
                 if file_ext in self.interesting_extensions and os.path.isfile(file_path):
                     self.file_paths.add(file_path)
-                    logger.info(f"Found document to analyze: {file_path} ({file_ext})")
-        logger.info(f"{Fore.GREEN}Found {len(self.file_paths)} documents{Style.RESET_ALL}")
+                    self.log.info(f"Found document to analyze: {file_path} ({file_ext})")
+        self.log.info(f"{Fore.GREEN}Found {len(self.file_paths)} documents{Style.RESET_ALL}")
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description="Sidikjari - Metadata extraction and analysis tool")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--url", "-u", help="Target URL to scan")
     source.add_argument("--local", "-l", help="Local directory of files to analyze (instead of URL)")
-    parser.add_argument("--output", "-o", default="output", help="Output directory")
+    source.add_argument("--web", action="store_true", help="Start the token-gated web interface instead of a scan")
+    parser.add_argument("--client", "-c", help="Client identifier (required for scans); results go to <output>/<client>/<run>/")
+    parser.add_argument("--output", "-o", default=DEFAULT_OUTPUT_DIR,
+                        help=f"Base results directory (default: {DEFAULT_OUTPUT_DIR}, or $SIDIKJARI_OUTPUT)")
     parser.add_argument("--depth", "-d", type=int, default=2,
                         help="Crawl depth (0=homepage and the documents it links, 1=pages linked from it, etc.)")
     parser.add_argument("--threads", "-t", type=int, default=10, help="Number of worker threads")
@@ -3215,28 +3650,68 @@ def main():
     parser.add_argument("--user-agent", choices=["default", "chrome", "firefox", "safari", "edge", "mobile", "random"],
                         default="default", help="User agent to use for web requests")
     parser.add_argument("--timeout", type=float, default=15.0, help="Per-request timeout in seconds (default: 15)")
+    parser.add_argument("--screenshot-timeout", type=int, default=20,
+                        help="Seconds to wait for a page to load before capturing it anyway (default: 20)")
     parser.add_argument("--max-file-size", type=float, default=DEFAULT_MAX_FILE_MB,
                         help=f"Skip documents larger than this many MB (default: {DEFAULT_MAX_FILE_MB})")
     parser.add_argument("--verify-tls", action="store_true",
                         help="Verify TLS certificates on web requests (off by default for assessment targets)")
     parser.add_argument("--no-map-tiles", action="store_true",
                         help="Do not load OpenStreetMap tiles in the report's GPS map (fully offline report)")
+    web = parser.add_argument_group("web interface (--web)")
+    web.add_argument("--host", default="0.0.0.0", help="Bind address (default: 0.0.0.0, all interfaces)")
+    web.add_argument("--port", type=int, default=8778, help="Listen port (default: 8778)")
+    web.add_argument("--token", default=os.environ.get("SIDIKJARI_TOKEN", ""),
+                     help="Access token (default: random per launch, or $SIDIKJARI_TOKEN)")
+    web.add_argument("--tls-cert", help="PEM certificate to serve the interface over HTTPS")
+    web.add_argument("--tls-key", help="PEM private key for --tls-cert")
+    web.add_argument("--max-jobs", type=int, default=2, help="Concurrent scans allowed from the web interface (default: 2)")
     parser.add_argument("--verbose", "-v", action="store_true", help="Debug logging")
     parser.add_argument("--version", action="version", version=f"Sidikjari {get_version()}")
+    return parser
 
+
+def scan_options_from_args(args):
+    """Keyword arguments shared by Sidikjari/LocalSidikjari, from parsed CLI args."""
+    return dict(threads=args.threads, time_delay=args.time_delay, user_agent=args.user_agent,
+                verify_tls=args.verify_tls, max_file_mb=args.max_file_size, timeout=args.timeout,
+                screenshot_timeout=args.screenshot_timeout, map_tiles=not args.no_map_tiles)
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
+
+    if args.threads < 1 or args.depth < 0 or args.time_delay < 0 or args.timeout <= 0 or args.max_file_size <= 0:
+        parser.error("--threads must be >= 1; --depth and --time-delay >= 0; --timeout and --max-file-size > 0")
+    if args.screenshot_timeout < 5:
+        parser.error("--screenshot-timeout must be at least 5 seconds")
+
+    setup_console_logging(args.verbose)
+
+    if args.web:
+        if bool(args.tls_cert) != bool(args.tls_key):
+            parser.error("--tls-cert and --tls-key must be given together")
+        if not shutil.which('exiftool'):
+            print(f"{Fore.RED}Error: ExifTool is required but not found in PATH.{Style.RESET_ALL}")
+            sys.exit(1)
+        sys.path.insert(0, _SCRIPT_DIR)
+        import webui
+        webui.serve(args, sys.modules[__name__])
+        return
 
     if not args.url and not args.local:
         parser.print_help()
-        print(f"\n{Fore.RED}Error: You must provide either a URL to scan or a local directory{Style.RESET_ALL}")
+        print(f"\n{Fore.RED}Error: provide --url or --local (or --web for the web interface){Style.RESET_ALL}")
         sys.exit(1)
-    if args.threads < 1 or args.depth < 0 or args.time_delay < 0 or args.timeout <= 0 or args.max_file_size <= 0:
-        parser.error("--threads must be >= 1; --depth and --time-delay >= 0; --timeout and --max-file-size > 0")
+    if not args.client:
+        parser.error("--client/-c is required for scans")
+    try:
+        client_slug(args.client)
+    except ValueError as e:
+        parser.error(f"--client: {e}")
     if args.local and not os.path.isdir(args.local):
         parser.error(f"--local directory does not exist: {args.local}")
-
-    os.makedirs(args.output, exist_ok=True)
-    setup_logging(args.output, args.verbose)
 
     print(f"""{Fore.CYAN}
     ███████████████████████████████████████████████
@@ -3257,25 +3732,29 @@ def main():
         print(f"\n{Fore.YELLOW}Warning: Chrome/Chromium not found. Website and form screenshots will be skipped.{Style.RESET_ALL}")
         print(f"{Fore.YELLOW}Install google-chrome or chromium, or set SIDIKJARI_CHROME to the browser binary.{Style.RESET_ALL}")
 
-    common = dict(output_dir=args.output, threads=args.threads, time_delay=args.time_delay,
-                  user_agent=args.user_agent, verify_tls=args.verify_tls,
-                  max_file_mb=args.max_file_size, timeout=args.timeout)
+    _, _, run_dir = create_run_dir(args.output, args.client,
+                                   target_label_for(url=args.url, local_dir=args.local))
+    options = scan_options_from_args(args)
     try:
         if args.url:
-            scanner = Sidikjari(target_url=args.url, depth=args.depth, **common)
+            scanner = Sidikjari(target_url=args.url, output_dir=run_dir, depth=args.depth,
+                                client=args.client, **options)
         else:
             print(f"{Fore.GREEN}Analyzing local directory: {args.local}{Style.RESET_ALL}")
-            scanner = LocalSidikjari(input_dir=args.local, **common)
-        scanner.map_tiles = not args.no_map_tiles
-        report = scanner.run()
-        sys.exit(0 if report else 2)
-    except KeyboardInterrupt:
-        print(f"\n{Fore.YELLOW}Interrupted.{Style.RESET_ALL}")
-        sys.exit(130)
+            scanner = LocalSidikjari(input_dir=args.local, output_dir=run_dir, client=args.client, **options)
     except Exception as e:
-        logger.exception("Error during execution")
+        logger.exception("Could not start the scan")
         print(f"\n{Fore.RED}An error occurred: {e}{Style.RESET_ALL}")
         sys.exit(1)
+
+    try:
+        report = scanner.run()
+    except KeyboardInterrupt:
+        scanner.cancel()
+        print(f"\n{Fore.YELLOW}Interrupted.{Style.RESET_ALL}")
+        sys.exit(130)
+    status = scanner.run_meta.get("status")
+    sys.exit(0 if report else (130 if status == "cancelled" else 2))
 
 
 if __name__ == "__main__":
