@@ -128,7 +128,7 @@ Opening that URL plants an HttpOnly cookie and strips the token from the address
 
 Reports open under a sandboxing Content-Security-Policy: they run in an opaque origin with no network access except OpenStreetMap tiles, so content from target documents cannot reach the console's API.
 
-Plain HTTP sends the token in clear text. On untrusted networks use `--tls-cert`/`--tls-key`, an SSH tunnel, or bind to a specific address with `--host`.
+Plain HTTP sends the token in clear text. On untrusted networks use `--tls-cert`/`--tls-key`, an SSH tunnel, or restrict the listener with `--interface tun0` (or `--host <address>`).
 
 ### Screenshots
 
@@ -158,6 +158,7 @@ Web interface:
 
 - `--web`: Start the web interface instead of a scan
 - `--host`: Bind address (default: `0.0.0.0`)
+- `--interface`, `-i`: Listen only on this interface's IPv4 address, e.g. `eth0`, `tun0`, `tailscale0` (cannot be combined with `--host`)
 - `--port`: Listen port (default: 8778)
 - `--token`: Fixed access token, 16+ characters (default: random per launch, or `$SIDIKJARI_TOKEN`)
 - `--tls-cert`, `--tls-key`: Serve over HTTPS

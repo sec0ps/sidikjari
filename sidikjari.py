@@ -3660,6 +3660,8 @@ def build_parser():
                         help="Do not load OpenStreetMap tiles in the report's GPS map (fully offline report)")
     web = parser.add_argument_group("web interface (--web)")
     web.add_argument("--host", default="0.0.0.0", help="Bind address (default: 0.0.0.0, all interfaces)")
+    web.add_argument("--interface", "-i", metavar="NAME",
+                     help="Listen only on this network interface's IPv4 address (e.g. eth0, tun0, tailscale0)")
     web.add_argument("--port", type=int, default=8778, help="Listen port (default: 8778)")
     web.add_argument("--token", default=os.environ.get("SIDIKJARI_TOKEN", ""),
                      help="Access token (default: random per launch, or $SIDIKJARI_TOKEN)")
@@ -3692,6 +3694,8 @@ def main():
     if args.web:
         if bool(args.tls_cert) != bool(args.tls_key):
             parser.error("--tls-cert and --tls-key must be given together")
+        if args.interface and args.host != "0.0.0.0":
+            parser.error("use either --host or --interface, not both")
         if not shutil.which('exiftool'):
             print(f"{Fore.RED}Error: ExifTool is required but not found in PATH.{Style.RESET_ALL}")
             sys.exit(1)

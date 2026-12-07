@@ -583,6 +583,57 @@ def _sse_write(h, event, data):
 # Entry point
 # ===========================================================================
 
+def interface_ipv4(name):
+    """IPv4 address of a network interface, or None. Linux uses the SIOCGIFADDR ioctl;
+    other Unix systems fall back to `ip` / `ifconfig` output."""
+    import subprocess
+    try:
+        import fcntl
+        import struct
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            packed = fcntl.ioctl(sock.fileno(), 0x8915,  # SIOCGIFADDR
+                                 struct.pack('256s', name[:15].encode()))
+            return socket.inet_ntoa(packed[20:24])
+    except (ImportError, OSError):
+        pass
+    for cmd in (["ip", "-o", "-4", "addr", "show", "dev", name], ["ifconfig", name]):
+        if not shutil.which(cmd[0]):
+            continue
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        match = re.search(r'inet (?:addr:)?(\d+\.\d+\.\d+\.\d+)', out)
+        if match:
+            return match.group(1)
+    return None
+
+
+def list_interfaces():
+    """[(name, ipv4 or None)] for every interface the OS reports."""
+    try:
+        names = [name for _, name in socket.if_nameindex()]
+    except (AttributeError, OSError):
+        return []
+    return [(name, interface_ipv4(name)) for name in names]
+
+
+def resolve_bind_host(args):
+    """--interface wins over --host; returns (address, description)."""
+    name = getattr(args, "interface", None)
+    if not name:
+        return args.host, ("all interfaces" if args.host in ("0.0.0.0", "") else args.host)
+    available = list_interfaces()
+    if available and name not in {n for n, _ in available}:
+        listing = ", ".join(f"{n} ({ip or 'no IPv4'})" for n, ip in available)
+        raise SystemExit(f"--interface: no interface named {name!r}. Available: {listing}")
+    address = interface_ipv4(name)
+    if not address:
+        listing = ", ".join(f"{n} ({ip or 'no IPv4'})" for n, ip in available) or "unknown"
+        raise SystemExit(f"--interface: {name!r} has no IPv4 address (interfaces: {listing})")
+    return address, f"interface {name}"
+
+
 def _local_addresses():
     addresses = set()
     try:
@@ -609,7 +660,11 @@ def serve(args, sidikjari_module):
     os.makedirs(args.output, exist_ok=True)
     APP = AppState(args.output, max_jobs=max(1, getattr(args, "max_jobs", 2)))
 
-    httpd = ThreadingHTTPServer((args.host, args.port), Handler)
+    bind_host, bind_desc = resolve_bind_host(args)
+    try:
+        httpd = ThreadingHTTPServer((bind_host, args.port), Handler)
+    except OSError as e:
+        raise SystemExit(f"cannot listen on {bind_host}:{args.port}: {e}")
     httpd.daemon_threads = True
     httpd.tls = False
     scheme = "http"
@@ -621,8 +676,9 @@ def serve(args, sidikjari_module):
         httpd.tls = True
         scheme = "https"
 
-    hosts = _local_addresses() if args.host in ("0.0.0.0", "") else [args.host]
-    lines = [f"\n  Sidikjari web interface {SJ.get_version()}", f"  results: {APP.base_dir}"]
+    hosts = _local_addresses() if bind_host in ("0.0.0.0", "") else [bind_host]
+    lines = [f"\n  Sidikjari web interface {SJ.get_version()}", f"  results: {APP.base_dir}",
+             f"  listen:  {bind_host}:{args.port} ({bind_desc})"]
     for host in hosts or ["127.0.0.1"]:
         lines.append(f"  open:    {scheme}://{host}:{args.port}/?token={_TOKEN}")
     if not httpd.tls:
