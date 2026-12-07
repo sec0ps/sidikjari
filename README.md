@@ -59,17 +59,26 @@ git clone https://github.com/sec0ps/sidikjari.git
 cd sidikjari
 ```
 
-2. Install system dependencies:
+2. Run it:
 ```
-sudo apt install python3-venv libimage-exiftool-perl chromium   # or google-chrome-stable
-```
-
-3. Run it. On first execution Sidikjari creates `./.venv` next to the script, installs `requirements.txt` into it, and re-launches itself inside the venv. Later runs reuse the venv and only reinstall when a package is missing or `requirements.txt` changes.
-```
-python3 sidikjari.py --help
+python3 sidikjari.py --url example.com
 ```
 
-If you launch it from an already-activated venv, that venv is used instead. Set `SIDIKJARI_VENV=/path/to/venv` to relocate the managed venv, or `SIDIKJARI_NO_VENV=1` to disable venv handling and only verify that dependencies are present.
+Dependencies are handled on startup; nothing needs to be installed by hand.
+
+- **System packages.** ExifTool, the Python venv module (when Sidikjari has to create its own venv) and, for `--url` scans, Chrome/Chromium are checked first. Anything already present is skipped silently. Anything missing is installed with the platform package manager (`apt-get`, `dnf`, `yum`, `pacman`, `zypper`, `apk`, `brew` or `winget`), using `sudo` when not running as root. On Ubuntu-family amd64 systems Chrome is installed from Google's `.deb`, because Ubuntu's snap Chromium cannot write screenshots outside the user's home directory; elsewhere the distro's `chromium` package is used. A failed Chrome install only disables screenshots. A missing ExifTool or venv module stops the run with the package to install.
+- **Python packages.** Sidikjari then creates `./.venv` next to the script, installs `requirements.txt` into it, and re-launches itself inside the venv. Later runs reuse the venv and only reinstall when a package is missing or `requirements.txt` changes.
+
+`--help` and `--version` never install anything. If you launch Sidikjari from an already-activated venv, that venv is used instead.
+
+| Variable | Effect |
+| --- | --- |
+| `SIDIKJARI_NO_SYSDEPS=1` | Report missing system packages but do not install them |
+| `SIDIKJARI_VENV=/path` | Use this venv location instead of `./.venv` |
+| `SIDIKJARI_NO_VENV=1` | Do not create or switch venvs; only verify Python packages are present |
+| `SIDIKJARI_CHROME=/path` | Use this Chrome/Chromium binary |
+
+Manual equivalent on Debian/Kali: `sudo apt install libimage-exiftool-perl python3-venv chromium`
 
 ## Usage
 
@@ -100,8 +109,6 @@ python3 sidikjari.py --local /path/to/documents --output results --threads 10
 - `--no-map-tiles`: Omit OpenStreetMap tiles from the GPS map so the report makes no network requests when opened
 - `--verbose`, `-v`: Debug logging
 - `--version`: Print the version
-
-Environment variables: `SIDIKJARI_CHROME` (browser binary), `SIDIKJARI_VENV` (venv location), `SIDIKJARI_NO_VENV=1` (disable venv management).
 
 ### Output
 
@@ -151,7 +158,7 @@ For professional services, integrations, or support contact: operations@redcells
 **Email**: keith@redcellsecurity.org  
 **Website**: www.redcellsecurity.org  
 
-© 2025 Keith Pachulski. All rights reserved.
+© 2026 Keith Pachulski. All rights reserved.
 
 **This software is provided "as-is" under the MIT License. It should only be used for legitimate security assessments with proper authorization. The authors are not responsible for misuse or any damages resulting from the use of this software.
 

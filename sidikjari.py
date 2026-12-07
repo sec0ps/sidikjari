@@ -7,7 +7,7 @@
 # Email: keith@redcellsecurity.org
 # Website: www.redcellsecurity.org
 #
-# Copyright (c) 2025 Keith Pachulski. All rights reserved.
+# Copyright (c) 2026 Keith Pachulski. All rights reserved.
 #
 # License: This software is licensed under the MIT License.
 #          You are free to use, modify, and distribute this software
@@ -125,7 +125,238 @@ def _install_requirements(python_exe):
         sys.exit(1)
 
 
+# =============================================================================
+# System dependency bootstrap
+# -----------------------------------------------------------------------------
+# Runs before the venv stage, stdlib only. Checks for:
+#   exiftool       - required
+#   venv/ensurepip - required when Sidikjari has to create its own venv
+#   Chrome         - optional, only checked for --url scans (screenshots)
+# Anything present is skipped silently. Anything missing is installed with the
+# platform package manager (apt, dnf, yum, pacman, zypper, apk, brew, winget),
+# using sudo when not running as root. Not run for --help / --version.
+#
+#   SIDIKJARI_NO_SYSDEPS=1    report missing system packages but never install
+# =============================================================================
+
+def _read_os_release():
+    info = {}
+    try:
+        with open("/etc/os-release", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if "=" in line:
+                    key, value = line.rstrip("\n").split("=", 1)
+                    info[key] = value.strip().strip('"')
+    except OSError:
+        pass
+    return info
+
+
+def _find_chrome_binary():
+    """Locate Chrome/Chromium. SIDIKJARI_CHROME overrides discovery."""
+    import shutil as _shutil
+    override = os.environ.get("SIDIKJARI_CHROME")
+    candidates = [override] if override else []
+    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome"):
+        found = _shutil.which(name)
+        if found:
+            candidates.append(found)
+    candidates += [
+        "/snap/bin/chromium",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
+        os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
+        os.path.expandvars(r"%LocalAppData%\Google\Chrome\Application\chrome.exe"),
+    ]
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _venv_module_usable():
+    import importlib
+    import importlib.util
+    importlib.invalidate_caches()
+    return importlib.util.find_spec("venv") is not None and importlib.util.find_spec("ensurepip") is not None
+
+
+def _detect_package_manager():
+    import shutil as _shutil
+    if sys.platform == "darwin":
+        return "brew" if _shutil.which("brew") else None
+    if os.name == "nt":
+        return "winget" if _shutil.which("winget") else None
+    for manager in ("apt-get", "dnf", "yum", "pacman", "zypper", "apk"):
+        if _shutil.which(manager):
+            return manager
+    return None
+
+
+def _privileged(cmd):
+    """Prefix sudo when needed. Returns None if elevation is impossible."""
+    import shutil as _shutil
+    if os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0:
+        return cmd
+    if not _shutil.which("sudo"):
+        return None
+    return ["sudo"] + ([] if sys.stdin.isatty() else ["-n"]) + cmd
+
+
+def _run_install(cmd, privileged=True, env=None):
+    full = _privileged(cmd) if privileged else cmd
+    if full is None:
+        _bootstrap_msg(f"Cannot install system packages: not root and sudo is unavailable. Run as root: {' '.join(cmd)}")
+        return False
+    _bootstrap_msg("Running: " + " ".join(full))
+    try:
+        return subprocess.run(full, env=env).returncode == 0
+    except OSError as exc:
+        _bootstrap_msg(f"Failed to run {full[0]}: {exc}")
+        return False
+
+
+_APT_UPDATED = False
+
+
+def _apt_install(packages):
+    global _APT_UPDATED
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+    if not _APT_UPDATED:
+        _run_install(["apt-get", "update", "-q"], env=env)
+        _APT_UPDATED = True
+    return _run_install(["apt-get", "install", "-y", "-q", "--no-install-recommends"] + packages, env=env)
+
+
+def _install_chrome_apt(os_info):
+    """Debian/Kali/Parrot: chromium from the distro repo. Ubuntu family on amd64: Google
+    Chrome .deb (Ubuntu's chromium is a snap whose confinement breaks --screenshot paths)."""
+    import platform
+    import tempfile as _tempfile
+    import urllib.request
+    family = f"{os_info.get('ID', '')} {os_info.get('ID_LIKE', '')}".lower()
+    if "ubuntu" not in family:
+        return _apt_install(["chromium"])
+    if platform.machine().lower() not in ("x86_64", "amd64"):
+        return _apt_install(["chromium-browser"])
+    url = "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb"
+    _bootstrap_msg(f"Downloading Google Chrome from {url}")
+    with _tempfile.TemporaryDirectory(prefix="sidikjari-chrome-") as tmp:
+        deb = os.path.join(tmp, "google-chrome-stable_current_amd64.deb")
+        try:
+            with urllib.request.urlopen(url, timeout=120) as resp, open(deb, "wb") as fh:
+                while True:
+                    chunk = resp.read(1 << 20)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+            os.chmod(tmp, 0o755)
+            os.chmod(deb, 0o644)  # readable by apt's _apt sandbox user
+        except OSError as exc:
+            _bootstrap_msg(f"Chrome download failed: {exc}")
+            return False
+        return _apt_install([deb])
+
+
+def _install_system_packages(manager, missing, os_info):
+    """Install each missing component; returns the list still missing afterwards."""
+    py_venv_pkg = f"python{sys.version_info.major}.{sys.version_info.minor}-venv"
+    packages = {
+        "apt-get": {"exiftool": ["libimage-exiftool-perl"]},
+        "dnf": {"exiftool": ["perl-Image-ExifTool"], "chrome": ["chromium"]},
+        "yum": {"exiftool": ["perl-Image-ExifTool"], "chrome": ["chromium"]},
+        "pacman": {"exiftool": ["perl-image-exiftool"], "chrome": ["chromium"]},
+        "zypper": {"exiftool": ["exiftool"], "chrome": ["chromium"], "venv": ["python3-venv"]},
+        "apk": {"exiftool": ["exiftool"], "chrome": ["chromium"]},
+        "brew": {"exiftool": ["exiftool"]},
+        "winget": {"exiftool": ["OliverBetz.ExifTool"], "chrome": ["Google.Chrome"]},
+    }.get(manager, {})
+
+    for component in missing:
+        if manager == "apt-get" and component == "venv":
+            if not _apt_install([py_venv_pkg]):
+                _apt_install(["python3-venv"])
+            continue
+        if manager == "apt-get" and component == "chrome":
+            _install_chrome_apt(os_info)
+            continue
+        if manager == "brew" and component == "chrome":
+            _run_install(["brew", "install", "--cask", "google-chrome"], privileged=False)
+            continue
+        pkgs = packages.get(component)
+        if not pkgs:
+            _bootstrap_msg(f"No automatic install for '{component}' with {manager}; install it manually")
+            continue
+        if manager == "apt-get":
+            _apt_install(pkgs)
+        elif manager in ("dnf", "yum"):
+            _run_install([manager, "install", "-y"] + pkgs)
+        elif manager == "pacman":
+            _run_install(["pacman", "-S", "--noconfirm", "--needed"] + pkgs)
+        elif manager == "zypper":
+            _run_install(["zypper", "--non-interactive", "install"] + pkgs)
+        elif manager == "apk":
+            _run_install(["apk", "add", "--no-cache"] + pkgs)
+        elif manager == "brew":
+            _run_install(["brew", "install"] + pkgs, privileged=False)
+        elif manager == "winget":
+            for pkg in pkgs:
+                _run_install(["winget", "install", "-e", "--id", pkg, "--silent",
+                              "--accept-package-agreements", "--accept-source-agreements"], privileged=False)
+    return _missing_system_components(want_chrome="chrome" in missing, want_venv="venv" in missing)
+
+
+def _missing_system_components(want_chrome, want_venv):
+    import shutil as _shutil
+    missing = []
+    if not _shutil.which("exiftool"):
+        missing.append("exiftool")
+    if want_venv and not _venv_module_usable():
+        missing.append("venv")
+    if want_chrome and not _find_chrome_binary():
+        missing.append("chrome")
+    return missing
+
+
+def _ensure_system_dependencies(argv):
+    if any(arg in ("-h", "--help", "--version") for arg in argv):
+        return
+    wants_url = any(arg in ("-u", "--url") or arg.startswith("--url=") or (arg.startswith("-u") and len(arg) > 2)
+                    for arg in argv)
+    opted_out_venv = os.environ.get("SIDIKJARI_NO_VENV", "").strip().lower() in ("1", "true", "yes")
+    needs_venv_module = not (_in_any_venv() or opted_out_venv or os.path.isfile(_venv_python(_VENV_DIR)))
+
+    missing = _missing_system_components(want_chrome=wants_url, want_venv=needs_venv_module)
+    if not missing:
+        return
+
+    labels = {"exiftool": "ExifTool", "venv": "Python venv module", "chrome": "Chrome/Chromium (screenshots)"}
+    _bootstrap_msg("Missing system dependencies: " + ", ".join(labels[m] for m in missing))
+
+    if os.environ.get("SIDIKJARI_NO_SYSDEPS", "").strip().lower() in ("1", "true", "yes"):
+        _bootstrap_msg("SIDIKJARI_NO_SYSDEPS is set; not installing")
+    else:
+        manager = _detect_package_manager()
+        if manager is None:
+            _bootstrap_msg("No supported package manager found; install the missing dependencies manually")
+        else:
+            missing = _install_system_packages(manager, missing, _read_os_release())
+
+    if "chrome" in missing:
+        _bootstrap_msg("Chrome/Chromium still unavailable; continuing without screenshots")
+        missing.remove("chrome")
+    if missing:
+        _bootstrap_msg("Still missing: " + ", ".join(labels[m] for m in missing) + ". Install them and re-run.")
+        sys.exit(1)
+
+
 def _ensure_environment():
+    # System packages first: creating the venv itself may depend on them.
+    # Skipped after the re-exec into the venv - the parent process already checked.
+    if not os.environ.get(_BOOTSTRAP_FLAG):
+        _ensure_system_dependencies(sys.argv[1:])
+
     if not os.path.isfile(_REQUIREMENTS):
         _bootstrap_msg(f"requirements.txt not found at {_REQUIREMENTS}; skipping dependency bootstrap")
         return
@@ -1072,28 +1303,10 @@ class Sidikjari:
 
     @classmethod
     def find_chrome(cls):
-        """Locate a Chrome/Chromium binary. SIDIKJARI_CHROME overrides discovery."""
-        if cls._chrome_path_cache is not None:
-            return cls._chrome_path_cache or None
-        override = os.environ.get("SIDIKJARI_CHROME")
-        candidates = [override] if override else []
-        for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome"):
-            found = shutil.which(name)
-            if found:
-                candidates.append(found)
-        candidates += [
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            "/Applications/Chromium.app/Contents/MacOS/Chromium",
-            os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
-            os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
-            os.path.expandvars(r"%LocalAppData%\Google\Chrome\Application\chrome.exe"),
-        ]
-        for candidate in candidates:
-            if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-                cls._chrome_path_cache = candidate
-                return candidate
-        cls._chrome_path_cache = ""
-        return None
+        """Locate a Chrome/Chromium binary (cached). SIDIKJARI_CHROME overrides discovery."""
+        if cls._chrome_path_cache is None:
+            cls._chrome_path_cache = _find_chrome_binary() or ""
+        return cls._chrome_path_cache or None
 
     def _screenshot(self, url, output_path, full_page=False, window=(1920, 1080), budget_ms=8000):
         """Capture a screenshot with headless Chrome. Returns output_path or None."""
